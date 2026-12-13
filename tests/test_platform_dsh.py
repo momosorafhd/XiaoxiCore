@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event, Thread
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +19,7 @@ from xixi_core.platform.auth import AuthStore
 from xixi_core.platform.errors import PlatformError
 from xixi_core.platform.http import create_app
 from xixi_core.runtime import BridgeRuntime
+from plugins.dsh_bridge.plugin import DshService
 
 
 ORIGIN = "http://127.0.0.1:18910"
@@ -37,6 +41,7 @@ class TestPlatformDsh(unittest.TestCase):
         }), encoding="utf-8")
         self.caps = {"time": 1, "compaction": 1}
         self.session_specs = {}
+        self.session_usage_payloads = {}
         environment = patch.dict(os.environ, {"XIXI_DSH_BRIDGE_TOKEN": "isolated-dsh-policy-test-token"})
         environment.start()
         self.addCleanup(environment.stop)
@@ -66,6 +71,9 @@ class TestPlatformDsh(unittest.TestCase):
         if path.startswith("/sessions/") and path.endswith("/state"):
             identifier = path.split("/")[2]
             return {"id": self.session_specs[identifier]["id"], "status": "idle"}
+        if path.startswith("/sessions/") and path.endswith("/usage"):
+            identifier = path.split("/")[2]
+            return self.session_usage_payloads.get(identifier, {"usedTokens": 6600, "contextWindow": 10000, "source": "dsh"})
         self.fail(f"Unexpected Bridge request: {path}")
 
     def read_policy(self):
@@ -75,6 +83,63 @@ class TestPlatformDsh(unittest.TestCase):
 
     def save_policy(self, payload):
         return self.client.post(POLICY, base_url=ORIGIN, headers=self.headers, json=payload)
+
+    def test_daily_abort_is_sent_while_dsh_admission_is_still_in_flight(self):
+        cancel, entering, aborted = Event(), Event(), Event()
+        paths = []
+
+        def request(path, body, timeout):
+            paths.append(path)
+            if path.endswith("/deliver"):
+                entering.set()
+                if not aborted.wait(3):
+                    raise AssertionError("取消请求没有打断正在等待的投递")
+                return {"status": "stopped"}
+            self.assertEqual(body, {"inputId": "input-test", "keepInbox": False})
+            self.assertTrue(path.endswith("/cancel"))
+            aborted.set()
+            return {}
+
+        bridge = DshService(SimpleNamespace(request=request), "dsh", "fixture", SimpleNamespace(data_dir=ROOT), 2)
+
+        def new_message():
+            if entering.wait(2):
+                cancel.set()
+
+        sender = Thread(target=new_message)
+        sender.start()
+        with self.assertRaises(PlatformError) as exc:
+            bridge._deliver_turn("daily-test", {"inputId": "input-test"}, cancel, interrupt_admission=True)
+        sender.join(timeout=2)
+        self.assertEqual(exc.exception.code, "dsh_interrupted")
+        self.assertEqual(paths, ["/sessions/daily-test/deliver", "/sessions/daily-test/cancel"])
+
+    def test_work_and_think_can_finish_past_daily_timeout(self):
+        paths = []
+        started = time.monotonic()
+
+        def request(path, body, timeout):
+            paths.append(path)
+            if path.endswith("/state"):
+                return {"kind": "think"}
+            if path == "/sessions":
+                return {"id": body["id"]}
+            if path.endswith("/deliver"):
+                return {"status": "running"}
+            return {"status": "completed", "text": "仍可正常完成"} if time.monotonic() - started >= .06 else {"status": "running"}
+
+        class Services:
+            def get(self, name):
+                raise PlatformError("service_unavailable", name, 503)
+
+        bridge = DshService(SimpleNamespace(request=request), "dsh", "fixture",
+                            SimpleNamespace(data_dir=ROOT, services=Services()), .015)
+        bridge.poll_interval = .005
+        self.assertEqual(bridge.run_background_work(
+            {"specification": {"id": "work-test"}, "text": "work"}, cancel_event=Event()), "仍可正常完成")
+        started = time.monotonic()
+        self.assertEqual(bridge.execute("think-test", [], kind="think", cancel_event=Event()), "仍可正常完成")
+        self.assertFalse(any(path.endswith("/cancel") for path in paths))
 
     def test_large_artifact_reaches_authenticated_work_service(self):
         class WorkReceiver:
@@ -169,3 +234,102 @@ class TestPlatformDsh(unittest.TestCase):
         self.assertEqual(restored.status_code, 200)
         self.assertEqual(restored.json["compaction"], {"checkpoint": "已有检查点"})
         self.assertEqual(list(restored.json["policy"]["runtime"]["sessionTitle"]["templates"]), ["system"])
+
+    def test_session_usage_computes_ratio(self):
+        bridge = self.platform.services.get("dsh_bridge")
+        session = bridge.open_session()
+        usage = bridge.session_usage(session)
+        self.assertAlmostEqual(usage["ratio"], 0.66)
+        self.session_usage_payloads[session] = {"source": "unavailable"}
+        self.assertIsNone(bridge.session_usage(session)["ratio"])
+
+    def test_library_revise_and_soft_delete_tools(self):
+        from zoneinfo import ZoneInfo
+        from xixi_core.library_v04 import LibraryV04
+        from plugins.library.service import LibraryService
+
+        temporary = tempfile.TemporaryDirectory(prefix="xixi-dsh-lib-tools-")
+        self.addCleanup(temporary.cleanup)
+        backend = LibraryV04(Path(temporary.name) / "library.sqlite3")
+        self.addCleanup(backend.close)
+        service = LibraryService(backend, ZoneInfo("Asia/Shanghai"))
+        bridge = self.platform.services.get("dsh_bridge")
+        get_service = self.platform.services.get
+
+        def resolve(name):
+            return service if name == "library" else get_service(name)
+
+        with patch.object(self.platform.services, "get", side_effect=resolve):
+            direct = DshService(SimpleNamespace(request=lambda *_a, **_kw: {}), "dsh", "fixture",
+                                SimpleNamespace(data_dir=Path(temporary.name), services=self.platform.services), 2)
+            daily_tools = direct._library_tools("chat")
+            think_tools = direct._library_tools("think")
+            dream_tools = direct._library_tools("dream")
+            for name in ("library_revise", "library_mark_delete", "library_cancel_delete"):
+                self.assertIn(name, daily_tools)
+                self.assertIn(name, think_tools)
+                self.assertNotIn(name, dream_tools)
+
+            recorded = bridge.handle_tool({
+                "sessionKind": "daily", "sessionId": "daily-1", "inputId": "in-1",
+                "tool": "library_record", "requestId": "req-rec-1",
+                "args": {"category": "认识与判断", "title": "旧标题", "body": "旧判断正文"},
+            })
+            self.assertTrue(recorded["ok"], recorded)
+            item_id = recorded["data"]["id"]
+            self.assertEqual(recorded["data"]["version"], 1)
+
+            revised = bridge.handle_tool({
+                "sessionKind": "think", "sessionId": "think-1", "inputId": "in-2",
+                "tool": "library_revise", "requestId": "req-rev-1",
+                "args": {"itemId": item_id, "expectedVersion": 1, "title": "新标题", "body": "订正后的正文"},
+            })
+            self.assertTrue(revised["ok"], revised)
+            self.assertEqual(revised["data"]["version"], 2)
+            self.assertEqual(revised["data"]["title"], "新标题")
+            self.assertEqual(revised["data"]["body"], "订正后的正文")
+
+            marked = bridge.handle_tool({
+                "sessionKind": "daily", "sessionId": "daily-1", "inputId": "in-3",
+                "tool": "library_mark_delete", "requestId": "req-del-1",
+                "args": {"itemId": item_id, "expectedVersion": 2, "reason": "信息已过时"},
+            })
+            self.assertTrue(marked["ok"], marked)
+            self.assertEqual(marked["data"]["status"], "delete_marked")
+            self.assertEqual(marked["data"]["version"], 3)
+            self.assertFalse(marked["data"]["permanentDeletion"])
+
+            searched_hidden = bridge.handle_tool({
+                "sessionKind": "daily", "sessionId": "daily-1", "inputId": "in-4",
+                "tool": "library_search", "requestId": "req-search-1",
+                "args": {"query": "订正后的正文", "categories": ["认识与判断"]},
+            })
+            self.assertTrue(searched_hidden["ok"], searched_hidden)
+            self.assertEqual(searched_hidden["data"]["items"], [])
+
+            restored = bridge.handle_tool({
+                "sessionKind": "think", "sessionId": "think-1", "inputId": "in-5",
+                "tool": "library_cancel_delete", "requestId": "req-undel-1",
+                "args": {"itemId": item_id, "expectedVersion": 3},
+            })
+            self.assertTrue(restored["ok"], restored)
+            self.assertEqual(restored["data"]["status"], "active")
+            self.assertEqual(restored["data"]["version"], 4)
+
+            searched_back = bridge.handle_tool({
+                "sessionKind": "daily", "sessionId": "daily-1", "inputId": "in-6",
+                "tool": "library_search", "requestId": "req-search-2",
+                "args": {"query": "订正后的正文", "categories": ["认识与判断"]},
+            })
+            self.assertTrue(searched_back["ok"], searched_back)
+            self.assertEqual([item["id"] for item in searched_back["data"]["items"]], [item_id])
+
+            for denied_kind in ("work", "dream", "idle"):
+                for write_tool in ("library_revise", "library_mark_delete", "library_cancel_delete"):
+                    with self.assertRaises(PlatformError) as exc:
+                        bridge.handle_tool({
+                            "sessionKind": denied_kind, "sessionId": denied_kind + "-1", "inputId": "in-x",
+                            "tool": write_tool, "requestId": f"req-deny-{denied_kind}-{write_tool}",
+                            "args": {"itemId": item_id, "expectedVersion": 4, "body": "不允许"},
+                        })
+                    self.assertEqual(exc.exception.code, "dsh_tool_invalid")

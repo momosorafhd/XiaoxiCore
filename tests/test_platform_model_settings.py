@@ -113,14 +113,14 @@ class PlatformModelSettingsTests(unittest.TestCase):
         for text in ("/api/modules/model_settings/", "闲时换聊", "做梦", "最大生成 Token 数"):
             self.assertIn(text, js)
         css = self.call("/static/models.css").get_data()
-        self.assertEqual(css, (ROOT / "packages/xixi-core/xixi_core/modules/console/static" / "models.css").read_bytes())
+        self.assertEqual(css, (ROOT / "packages/xixi-core/xixi_core/modules/console" / "static" / "models.css").read_bytes())
         self.assertEqual(self.call(API + "catalog").json, CATALOG)
 
     def test_validate_restore_reset_and_persist_model_settings(self):
         self.login()
         initial = self.call(API + "settings").json
         self.assertEqual(initial, {"revision": 1, "bindings": {purpose: None for purpose in
-                         ("daily", "consolidation", "dream", "work", "leisure")}})
+                         ("daily", "think", "consolidation", "dream", "work", "leisure")}})
         self.assertEqual(self.catalog_reads, 0)
         desired = {"consolidation": selection(), "dream": selection(provider=None, model="basic", reasoningEffort="low")}
         saved = self.save(desired)
@@ -151,15 +151,19 @@ class PlatformModelSettingsTests(unittest.TestCase):
         bridge = self.core.services.get("dsh_bridge")
         previous = bridge.open_session()
         self.assertNotIn("model", self.specs[0])
+        self.assertEqual(self.specs[0]["preferredReasoningEffort"], "low")
+        bridge.open_session(kind="think")
+        self.assertEqual(self.specs[-1]["preferredReasoningEffort"], "high")
         settings = {
             "daily": selection(),
+            "think": selection(model="reasoning", reasoningEffort="high"),
             "consolidation": selection(provider=None, model="basic", reasoningEffort="low", agentPreset="standard"),
             "dream": selection(model="reasoning", maxTokens=800),
         }
         self.save(settings)
         self.assertEqual(bridge.open_session(previous), previous)
-        self.assertEqual(len(self.specs), 1)
-        for kind, purpose in (("daily", "daily"), ("idle", "consolidation"), ("dream", "dream")):
+        self.assertEqual(len(self.specs), 2)
+        for kind, purpose in (("daily", "daily"), ("think", "think"), ("idle", "consolidation"), ("dream", "dream")):
             with self.subTest(kind=kind):
                 new = bridge.open_session(kind=kind)
                 spec = self.specs[-1]

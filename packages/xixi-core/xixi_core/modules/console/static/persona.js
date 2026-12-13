@@ -2,7 +2,7 @@
 'use strict';
 (() => {
  const by=id=>document.getElementById(id);
- const kinds={daily:'日常对话',work:'独立工作',idle:'闲时整理',dream:'做梦回顾'};
+ const kinds={daily:'日常对话',think:'思考对话',work:'独立工作',idle:'闲时整理',dream:'做梦回顾'};
  const placements={system:'系统提示词',start:'会话开始',run:'每轮递交'};
  const newId=()=>globalThis.crypto?.randomUUID?.()||('console-'+Date.now()+'-'+Math.random().toString(16).slice(2));
  let summaries=null,summaryIntent=null,environmentVersion=null;

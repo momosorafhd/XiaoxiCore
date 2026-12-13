@@ -15,3 +15,11 @@ runtime/
 bridge.json
 secrets/
 .private/
+
+user.json
+role.md
+platform.json
+private/
+data/
+*.token
+!examples/user.json

@@ -1,4 +1,9 @@
-"""Minute-level Linux telemetry history and aggregation."""
+"""Minute history adapted from the old admin monitoring module.
+
+Source archive: server-admin/console/monitoring.py (2026-11-18).
+Source SHA256: 6974948f255d127c34d4d6d43b559c1a37f9610c40005434a0ba4b141eb8a426
+History SQL and aggregation are retained; alerts and notifications are excluded.
+"""
 from __future__ import annotations
 
 from contextlib import contextmanager

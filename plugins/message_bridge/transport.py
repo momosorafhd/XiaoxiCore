@@ -5,7 +5,8 @@ import threading
 import time
 import uuid
 
-from xixi_core.qq_onebot_reverse import IdleTimeout, ReverseListener
+from xixi_core.qq_onebot_reverse import ReverseListener
+from xixi_core.qq_onebot_reverse import IdleTimeout
 from xixi_core.platform.errors import PlatformError
 
 
@@ -31,9 +32,9 @@ class ReverseTransport:
         self.listener.open()
         self.thread.start()
 
-    def call(self, action, params, *, cancel_event=None):
+    def call(self, action, params, *, cancel_event=None, timeout=10):
         future = Future()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         with self.lock:
             if not self.connected.is_set():
                 raise disconnected()
@@ -94,6 +95,8 @@ class ReverseTransport:
                         raise disconnected()
                     self.last_error = None
                     self.connected.set()
+                    if getattr(self, "on_link", None):
+                        self.on_link(True)
                 elif isinstance(echo, str) and echo in pending:
                     future, _ = pending.pop(echo)
                     if event.get("status") == "ok" and event.get("retcode") == 0:
@@ -103,6 +106,7 @@ class ReverseTransport:
                 elif self.connected.is_set() and "post_type" in event:
                     self.receive(event)
         finally:
+            was_connected = self.connected.is_set()
             with self.lock:
                 self.connected.clear()
                 for future, _ in pending.values():
@@ -112,6 +116,9 @@ class ReverseTransport:
                     future = self.commands.get_nowait()[0]
                     if future.set_running_or_notify_cancel():
                         future.set_exception(disconnected())
+
+            if was_connected and getattr(self, "on_link", None):
+                self.on_link(False)
 
     def _run(self):
         while not self.stopping.is_set():

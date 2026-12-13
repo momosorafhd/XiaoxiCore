@@ -1,0 +1,8 @@
+#trash-items td { overflow-wrap:anywhere }
+#trash-items input[type=checkbox] { width:auto }
+#trash-preview, #purge-confirm { max-width:min(92vw,52rem); max-height:85vh; overflow:auto }
+#preview-text { white-space:pre-wrap; overflow-wrap:anywhere; max-height:56vh; overflow:auto }
+
+#trash-all-label { display:inline-flex; flex-direction:row; align-items:center; gap:.45rem; white-space:nowrap }
+#trash-all { width:auto }
+#purge-names { max-height:30vh; overflow:auto }

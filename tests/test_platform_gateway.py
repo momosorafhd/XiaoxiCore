@@ -87,7 +87,7 @@ class GatewayHttpTests(unittest.TestCase):
             self.assertEqual(self.auth_request(DSH_AUTH, address="10.50.0.7").status_code, 403)
             self.assertEqual(self.auth_request(DSH_AUTH, Origin=ORIGIN).status_code, 403)
             self.assertEqual(self.auth_request(DSH_AUTH, **{"X-Forwarded-For": "10.50.0.2, 127.0.0.1"}).status_code, 403)
-            self.assertEqual(self.auth_request(DSH_AUTH, **{"X-Forwarded-For": "198.51.100.2"}).status_code, 403)
+            self.assertEqual(self.auth_request(DSH_AUTH, **{"X-Forwarded-For": "10.1.1.2"}).status_code, 403)
             qq = self.auth_request(QQ_AUTH)
             self.assertEqual(qq.status_code, 204)
             self.assertNotIn("X-Xixi-DSH-Cookie", qq.headers)

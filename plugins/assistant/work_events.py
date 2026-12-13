@@ -1,4 +1,4 @@
-"""Persist independent work and deliver its events through the daily input queue."""
+"""Persist independent work, deadline reminders and results for the dispatching session."""
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -13,6 +13,7 @@ from xixi_core.privacy import private_sqlite
 
 
 EVENT_KINDS = {"restart", "fault", "recovery", "wake", "notice"}
+WORK_REMINDER = "目前已超过预期时间，是否遇到问题？如果可以快速收尾则收尾，否则留下交接等待后续任务。"
 
 
 def _text(value, field, maximum, *, empty=False):
@@ -38,6 +39,7 @@ class WorkEvents:
         self.on_change = on_change
         self._condition = Condition()
         self._running = self._closing = False
+        self._dream_paused = self._dream_stop_unconfirmed = False
         self._active = self._cancel = self._db = None
         self._threads = ()
 
@@ -91,6 +93,23 @@ class WorkEvents:
         with self._condition:
             return self._active is not None
 
+    def interrupt_for_dream(self):
+        with self._condition:
+            self._dream_paused = True
+            self._dream_stop_unconfirmed = False
+            if self._cancel is not None:
+                self._cancel.set()
+            return self._active
+
+    def dream_stop_confirmed(self):
+        with self._condition:
+            return self._active is None and not self._dream_stop_unconfirmed
+
+    def resume_after_dream(self):
+        with self._condition:
+            self._dream_paused = False
+            self._condition.notify_all()
+
     def stop(self):
         with self._condition:
             self._closing = True
@@ -117,15 +136,28 @@ class WorkEvents:
         return row
 
     def _view(self, row):
-        payload = json.loads(row["input"])
+        payload = self._payload(row)
         data = {"id": row["id"], "title": payload["title"], "state": row["state"], "createdAt": row["created"],
-                "updatedAt": row["updated"], "sessionId": row["session_id"], "origin": json.loads(row["origin"])}
+                "updatedAt": row["updated"], "sessionId": row["session_id"], "origin": self._destination(row),
+                "expectedMinutes": payload["expectedMinutes"], "reasoningEffort": payload["reasoningEffort"]}
+        if row["state"] == "running":
+            data["elapsedMinutes"] = round((time.time() - row["updated"]) / 60, 2)
         if row["result"] is not None:
             data["result"] = self._notice(row["id"], row["result"])
         return data
 
+    @staticmethod
+    def _payload(row):
+        return {"expectedMinutes": 30, "reasoningEffort": "medium", **json.loads(row["input"])}
+
+    @staticmethod
+    def _destination(row):
+        return {"kind": "think", **json.loads(row["origin"])}
+
     def submit_background_task(self, data, *, request_id, origin):
-        if not isinstance(data, dict) or set(data) - {"title", "objective", "contextRefs", "executor"}:
+        if not isinstance(origin, dict) or origin.get("kind") != "think":
+            raise ValueError("只有思考对话可以派发独立工作")
+        if not isinstance(data, dict) or set(data) - {"title", "objective", "contextRefs", "executor", "expectedMinutes", "reasoningEffort"}:
             raise ValueError("独立工作参数无效")
         objective = _text(data.get("objective"), "objective", 100000)
         title = _text(data.get("title", objective.strip()[:80]), "title", 500)
@@ -135,14 +167,21 @@ class WorkEvents:
         refs = [_text(ref, "contextRef", 1024) for ref in refs]
         if data.get("executor", "runtime") != "runtime":
             raise ValueError("独立工作执行器使用 runtime")
-        payload = {"objective": objective, "title": title, "contextRefs": refs, "executor": "runtime"}
+        expected = data.get("expectedMinutes", 30)
+        effort = data.get("reasoningEffort", "medium")
+        if type(expected) is not int or not 1 <= expected <= 525600:
+            raise ValueError("expectedMinutes 须为 1—525600 的整数分钟")
+        if effort not in ("none", "low", "medium", "high"):
+            raise ValueError("reasoningEffort 仅支持 none、low、medium、high")
+        payload = {"objective": objective, "title": title, "contextRefs": refs, "executor": "runtime",
+                   "expectedMinutes": expected, "reasoningEffort": effort}
         destination = self._origin(origin, session=True)
         request_id = _text(request_id, "requestId", 300)
 
         def replay():
             row = self._db.execute("SELECT * FROM work WHERE request_id=?", (request_id,)).fetchone()
             if row is not None:
-                if json.loads(row["input"]) != payload or json.loads(row["origin"]) != destination:
+                if self._payload(row) != payload or self._destination(row) != destination:
                     raise PlatformError("task_request_conflict", "同一工作请求编号的内容不同", 409)
                 return self._view(row)
             if not self._running or self._closing:
@@ -169,10 +208,13 @@ class WorkEvents:
     @staticmethod
     def _origin(origin, *, session=False):
         if not isinstance(origin, dict):
-            raise ValueError("需要原日常会话的消息渠道与收件人")
+            raise ValueError("需要派单会话的消息渠道与收件人")
         result = {"channel": _text(origin.get("channel"), "channel", 100), "peer": _text(origin.get("peer"), "peer", 300)}
         if session:
             result["sessionId"] = _text(origin.get("sessionId"), "sessionId", 180)
+            result["kind"] = origin.get("kind", "daily")
+            if result["kind"] not in ("daily", "think"):
+                raise ValueError("派单方须为 daily 或 think")
         return result
 
     def task_status(self, task_id):
@@ -198,15 +240,47 @@ class WorkEvents:
 
     @staticmethod
     def _notice(task_id, full):
-        return json.loads(result_notice(task_id, json.loads(full), "task-result:" + task_id,
-                                        sha256(full.encode("utf-8")).hexdigest(), len(full)))
+        result = json.loads(full)
+        summary = result["summary"]
+        return json.loads(result_notice(task_id, result, "task-result:" + task_id,
+                                        sha256(summary.encode("utf-8")).hexdigest(), len(summary)))
 
-    def read_task_result(self, task_id, offset=0, limit=DEFAULT_RESULT_PAGE_CHARS):
+    def read_task_result(self, task_id, offset=0, limit=DEFAULT_RESULT_PAGE_CHARS, artifact_offset=None):
+        if isinstance(task_id, str):
+            task_id = task_id.removeprefix("task-result:")
         with self._condition:
             row = self._task(task_id)
         if row["result"] is None:
             raise PlatformError("task_result_not_ready", "独立工作尚无持久结果", 409)
-        return {"taskId": task_id, "resultRef": "task-result:" + task_id, **_page(row["result"], offset, limit)}
+        result = json.loads(row["result"])
+        page = {"taskId": task_id, "resultRef": "task-result:" + task_id, "status": result["status"],
+                **_page(result["summary"], offset, limit)}
+        if artifact_offset is not None:
+            if type(artifact_offset) is not int or artifact_offset < 0:
+                raise ValueError("artifactOffset 须为非负整数")
+            refs = result["artifactRefs"]
+            end = artifact_offset + 20
+            page.update(artifactRefs=refs[artifact_offset:end], nextArtifactOffset=end if end < len(refs) else None)
+        return page
+
+    def require_active_session(self, session_id):
+        with self._condition:
+            if self._active is not None and self._cancel is not None and not self._cancel.is_set():
+                row = self._db.execute("SELECT 1 FROM work WHERE id=? AND session_id=? AND state='running'",
+                                       (self._active, session_id)).fetchone()
+                if row:
+                    return
+        raise PlatformError("task_inactive", "当前没有对应的独立工作在运行", 409)
+
+    def active_origin(self, session_id):
+        with self._condition:
+            if self._active is not None and self._cancel is not None and not self._cancel.is_set():
+                row = self._db.execute("SELECT origin FROM work WHERE id=? AND session_id=? AND state='running'",
+                                       (self._active, session_id)).fetchone()
+                if row:
+                    dest = self._destination(row)
+                    return {"channel": dest["channel"], "peer": dest["peer"]}
+        raise PlatformError("task_inactive", "当前没有对应的独立工作在运行", 409)
 
     def write_task_artifact(self, session_id, args, request_id):
         name = _text(args.get("name"), "name", 250)
@@ -232,8 +306,13 @@ class WorkEvents:
                 "sha256": sha256(value.encode("utf-8")).hexdigest()}
 
     def read_task_artifact(self, args):
+        ref = args.get("artifactRef")
+        if isinstance(ref, str) and ref.startswith("task-result:"):
+            raise ValueError("task_artifact_read 只接受产物列表 artifactRefs 中的 task-artifact: 引用；任务正文请用 task_result_read。")
+        if not isinstance(ref, str) or not ref.startswith("task-artifact:"):
+            raise ValueError("需要 artifactRefs 中的完整 task-artifact: 引用")
         with self._condition:
-            row = self._db.execute("SELECT * FROM work_artifacts WHERE ref=?", (args.get("artifactRef"),)).fetchone()
+            row = self._db.execute("SELECT * FROM work_artifacts WHERE ref=?", (ref,)).fetchone()
         if row is None:
             raise PlatformError("artifact_not_found", "独立工作产物不存在", 404)
         return {"artifactRef": row["ref"], "taskId": row["task_id"], "name": row["name"], "mediaType": row["media_type"],
@@ -288,11 +367,43 @@ class WorkEvents:
         full = canonical_json({"status": status, "summary": text, "artifactRefs": refs})
         now = time.time()
         self._db.execute("UPDATE work SET state=?,result=?,updated=? WHERE id=?", (status, full, now, task_id))
+        self._db.execute("UPDATE system_events SET delivered=1 WHERE id IN (?,?)",
+                         ("task_overdue-" + task_id, "work_reminder-" + task_id))
         payload = json.loads(task["input"])
-        origin = json.loads(task["origin"])
+        origin = self._destination(task)
         event = {**self._notice(task_id, full), "type": "task_result", "title": payload["title"]}
+        target = "think"
         self._put_event({"id": "task-result-" + task_id, "kind": "task_result", "time": now,
-                         "channel": origin["channel"], "peer": origin["peer"], "text": event["summary"], "event": event})
+                         "channel": origin["channel"], "peer": origin["peer"], "target": target,
+                         "text": event["summary"], "event": event})
+
+    def _schedule_deadline(self, task, started):
+        task_id = task["id"]
+        payload = self._payload(task)
+        origin = self._destination(task)
+        due = started + payload["expectedMinutes"] * 60
+        for kind in ("task_overdue", "work_reminder"):
+            self._put_event({"id": kind + "-" + task_id, "kind": kind, "time": due,
+                             "channel": origin["channel"], "peer": origin["peer"], "target": "think",
+                             "event": {"taskId": task_id, "title": payload["title"], "startedAt": started,
+                                       "expectedMinutes": payload["expectedMinutes"]}})
+
+    def _deliver_event(self, message):
+        if message["kind"] not in ("task_overdue", "work_reminder"):
+            self.enqueue_event(message)
+            return
+        event = message["event"]
+        with self._condition:
+            row = self._task(event["taskId"])
+        if row["state"] != "running":
+            return
+        if message["kind"] == "work_reminder":
+            self.context.services.get("dsh_bridge").remind_work(row["session_id"], message["id"], WORK_REMINDER)
+        else:
+            minutes = round((message["time"] - event["startedAt"]) / 60, 2)
+            event.update(status=row["state"], elapsedMinutes=minutes)
+            message["text"] = f"工作超期：{event['title']}（{event['taskId']}），已耗时 {minutes:g} 分钟，状态 {row['state']}。"
+            self.enqueue_event(message)
 
     def _run_events(self):
         while True:
@@ -311,7 +422,7 @@ class WorkEvents:
                     self._condition.wait(min(60, remaining))
                     continue
             try:
-                self.enqueue_event(json.loads(event["payload"]))
+                self._deliver_event(json.loads(event["payload"]))
                 with self._condition, self._db:
                     self._db.execute("UPDATE system_events SET delivered=1 WHERE id=?", (event["id"],))
             except Exception:
@@ -324,22 +435,35 @@ class WorkEvents:
             with self._condition:
                 if self._closing:
                     return
-                task = self._db.execute("SELECT * FROM work WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone() if self._running else None
+                task = self._db.execute(
+                    "SELECT * FROM work WHERE state='queued' ORDER BY created,id LIMIT 1"
+                ).fetchone() if self._running and not self._dream_paused else None
                 if task is None:
                     self._condition.wait()
                     continue
                 with self._db:
-                    self._db.execute("UPDATE work SET state='running',updated=? WHERE id=?", (time.time(), task["id"]))
+                    started = time.time()
+                    self._db.execute("UPDATE work SET state='running',updated=? WHERE id=?", (started, task["id"]))
+                    self._schedule_deadline(task, started)
                 self._active, self._cancel = task["id"], Event()
+                self._condition.notify_all()
+            stop_unconfirmed = False
             try:
                 reply = self.context.services.get("dsh_bridge").run_background_work(json.loads(task["frozen"]), cancel_event=self._cancel)
                 status = "completed"
             except Exception as error:
                 status = "stopped" if self._cancel.is_set() else "failed"
+                stop_unconfirmed = status == "stopped" and (
+                    not isinstance(error, PlatformError) or
+                    error.code not in {"dsh_interrupted", "dsh_interrupted_before_submit"}
+                )
                 reply = "独立工作已中断。" if status == "stopped" else f"独立工作执行失败：{str(error)[:500]}"
                 self.context.logger.warning("%s 执行结果：%s", task["id"], status)
             finally:
                 with self._condition, self._db:
+                    if self._dream_paused and stop_unconfirmed:
+                        self._dream_stop_unconfirmed = True
+                        status, reply = "failed", "睡前中断请求的结果待核实。"
                     self._finish(task, status, reply)
                     self._active = self._cancel = None
                     self._condition.notify_all()

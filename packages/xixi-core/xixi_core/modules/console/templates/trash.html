@@ -1,0 +1,10 @@
+{% extends 'base.html' %}{% set active='files' %}{% block title %}共享文件回收区{% endblock %}
+{% block final_styles %}<link rel="stylesheet" href="{{request.script_root}}/static/trash.css">{% endblock %}
+{% block scripts %}<script defer src="{{request.script_root}}/static/trash.js"></script>{% endblock %}
+{% block content %}{{heading('共享文件回收区','文件管理')}}
+<section class="panel"><div class="section-head"><a href="{{request.script_root}}/files">← 文件管理</a><div class="actions"><button id="trash-up" class="secondary" hidden>上一级</button><button id="trash-refresh" class="secondary">刷新</button><button id="trash-purge" class="danger" disabled>永久删除所选</button></div></div>
+<p id="trash-location" class="muted"></p><p id="trash-status" role="status"></p>
+<p id="trash-count" class="muted" aria-live="polite"></p><div class="table-wrap"><table><thead><tr><th><label id="trash-all-label"><input type="checkbox" id="trash-all" disabled>全选</label></th><th>名称</th><th>原位置</th><th>移入时间</th><th>大小</th></tr></thead><tbody id="trash-items"></tbody></table></div></section>
+<dialog id="trash-preview"><h2 id="preview-name"></h2><pre id="preview-text"></pre><div class="actions"><a id="trash-download">下载原文件</a><button id="preview-close">关闭</button></div></dialog>
+<dialog id="purge-confirm"><h2 id="purge-title">永久删除所选项目？</h2><p id="purge-progress" role="status"></p><p>文件夹及其全部内容会一起删除，此操作无法撤销。</p><ul id="purge-names"></ul><div class="actions"><button class="secondary" id="purge-cancel" autofocus>取消</button><button class="danger" id="purge-submit">确认永久删除</button></div></dialog>
+{% endblock %}

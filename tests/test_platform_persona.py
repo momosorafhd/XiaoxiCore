@@ -54,6 +54,15 @@ class PersonaTests(unittest.TestCase):
         minimal = self.sections(self.persona.session_sections(agent_preset="minimal"))
         self.assertEqual(minimal["mode.minimal"], "极简附加")
         self.assertNotIn("mode.standard", minimal)
+        think = self.sections(self.persona.session_sections("think", context={
+            "handoff": "不得出现在思考会话",
+            "currentStageSummaries": {"selfUnderstanding": "思考自我认识", "ownerUnderstanding": "思考主人认识", "version": 1},
+        }))
+        self.assertEqual(set(think), {"daily.role", "initial.environment", "stage.summaries", "think.instructions"})
+        self.assertEqual(think["daily.role"], "测试身份 {原样保留}")
+        self.assertIn("独立隔离环境", think["initial.environment"])
+        self.assertIn("思考自我认识", think["stage.summaries"])
+        self.assertNotIn("daily.role", self.sections(self.persona.session_sections("work")))
 
         reopened = PersonaStore(self.path)
         try:
@@ -100,6 +109,9 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("目录摘录", dream["maintenance.materials"])
         self.assertIn("主人偏好", dream["dream.stage_summaries"])
         self.assertIn("2026-11-18", dream["dream.instructions"])
+        self.assertIn("library_search", dream["dream.instructions"])
+        self.assertIn("library_read", dream["dream.instructions"])
+        self.assertNotIn("library_list", dream["dream.instructions"])
 
         publish_calls = []
         candidate = self.persona.prepare_dream_summaries({"stageSummaries": {
@@ -134,7 +146,7 @@ class PersonaTests(unittest.TestCase):
                  "event": {"eventType": "task_result", "taskId": "known-task", "title": "独立任务", "status": "completed",
                            "summary": "受限预览", "resultRef": "full_result", "artifactRefs": ["artifact-ref"],
                            "summaryTruncated": True}}
-        view = self.persona.run_text("daily", [event])
+        view = self.persona.run_text("think", [event])
         self.assertEqual(view.count("受限预览"), 1)
         self.assertIn("本轮仅提供简要结果", view)
         self.assertIn("artifact-ref", view)

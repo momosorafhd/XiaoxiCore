@@ -62,8 +62,9 @@ def owner_message(event, bot, owner, *, history=False):
             body.append(data["text"])
         else:
             attachments.append({"type": part["type"], "data": data})
+    text = "".join(body).replace("\r\n", "\n").replace("\r", "\n")
     return {"channel": "onebot:" + bot, "peer": owner, "id": identifier(event.get("message_id")),
-            "time": timestamp(event), "text": "".join(body), "attachments": attachments}
+            "time": timestamp(event), "text": text, "attachments": attachments}
 
 
 def authoritative_anchor(index_path, anchor, owner):
@@ -85,7 +86,7 @@ def authoritative_anchor(index_path, anchor, owner):
         raise incomplete("无法只读核对 SnowLuma 分页锚点的来源") from None
 
 
-def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size=200):
+def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size=200, partial=None):
     if stopped_at is None:
         return []
     lower, upper = math.floor(stopped_at), math.floor(started_at)
@@ -100,8 +101,10 @@ def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size
         data = call("get_friend_msg_history", {"user_id": int(owner), "message_id": anchor,
                                                "count": page_size, "reverse_order": True})
         rows = data.get("messages") if isinstance(data, dict) else None
-        if not isinstance(rows, list) or not rows:
+        if not isinstance(rows, list):
             raise incomplete("历史查询未能覆盖停止接收时间")
+        if not rows:
+            break
         if not all(isinstance(row, dict) for row in rows):
             raise incomplete("历史查询含无效消息")
         ids = [identifier(row.get("message_id")) for row in rows]
@@ -115,6 +118,8 @@ def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size
                 if normalized is not None:
                     items.append(normalized)
         pages.append(items)
+        if partial is not None:
+            partial[:0] = items
         if min(stamps) < lower:
             break
         # SnowLuma returns a page in ascending sequence order, anchor included.

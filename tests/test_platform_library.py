@@ -125,20 +125,25 @@ class PlatformLibraryTests(unittest.TestCase):
             service.publish_dream(revision, diary, request_id="stale")
         self.assertEqual(service.dispatch("diary", {"day": day})["items"][0]["version"], 2)
 
-    def test_dream_writes_only_revisions_from_its_frozen_full_memory_snapshot(self):
+    def test_dream_writes_only_revisions_from_its_targeted_memory_snapshot(self):
         service = self.library()
         issue = service.dispatch("record", {"category": "认识与判断", "body": "A" * 600 + "完整尾部",
                                             "sourceRefs": ["original-a"]}, "frozen-source")
         outside = service.dispatch("record", {"category": "兴趣", "body": "未展示条目",
                                               "sourceRefs": ["original-b"]}, "frozen-other")
-        snapshot = [item for item in service.dream_memories() if item["id"] == issue["id"]]
+        deleted = service.dispatch("record", {"category": "兴趣", "body": "已标记删除", "status": "delete_marked"},
+                                   "frozen-deleted")
+        with self.assertRaisesRegex(ValueError, "记忆编号"):
+            service.dream_revision_snapshot([issue["id"], {"invalid": "id"}])
+        snapshot = service.dream_revision_snapshot([issue["id"], issue["id"], "missing", deleted["id"]])
         self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["id"], issue["id"])
         self.assertTrue(snapshot[0]["body"].endswith("完整尾部"))
         self.assertEqual(snapshot[0]["sourceRefs"], ["original-a"])
         day = "2026-11-13"
         diary = {"day": day, "body": "固定日期回顾", "expectedVersion": 0, "sourceRefs": ["fixed-original"]}
         outside_edit = {"id": outside["id"], "expectedVersion": outside["version"], "body": "超范围"}
-        with self.assertRaisesRegex(ValueError, "本批已展示"):
+        with self.assertRaisesRegex(ValueError, "本批核对"):
             service.publish_dream([outside_edit], diary, existing_memories=snapshot,
                                   source_ids=["fixed-original"], request_id="reject-other")
         self.assertIsNone(service.dream_diary(day)["existingDiary"])
@@ -147,6 +152,25 @@ class PlatformLibraryTests(unittest.TestCase):
                                           source_ids=["fixed-original"], request_id="good-frozen")
         self.assertEqual(published["items"][0]["version"], 2)
         self.assertEqual(service.dream_diary(day)["diaryExpected"], 1)
+
+    def test_dream_revision_rejects_stale_version_before_and_after_snapshot(self):
+        service = self.library()
+        memory = service.dispatch("record", {"category": "认识与判断", "body": "初始认识",
+                                             "sourceRefs": ["original-a"]}, "initial-memory")
+        diary = {"day": "2026-11-13", "body": "固定日期回顾", "expectedVersion": 0}
+        revision = {"id": memory["id"], "expectedVersion": memory["version"], "body": "模型修订"}
+        earlier = service.dream_revision_snapshot([memory["id"]])
+        service.dispatch("revise", {"id": memory["id"], "expectedVersion": memory["version"],
+                                    "changes": {"body": "主人刚修订"}}, "owner-edits-memory")
+        current = service.dream_revision_snapshot([memory["id"]])
+        self.assertEqual(current[0]["version"], memory["version"] + 1)
+        with self.assertRaisesRegex(ValueError, "当前版本"):
+            service.validate_dream_output([revision], diary, existing_memories=current, source_ids=["fixed-original"])
+        with self.assertRaisesRegex(ValueError, "版本冲突"):
+            service.publish_dream([revision], diary, existing_memories=earlier,
+                                  source_ids=["fixed-original"], request_id="reject-stale")
+        self.assertEqual(service.read(memory["id"])["item"]["body"], "主人刚修订")
+        self.assertIsNone(service.dream_diary(diary["day"])["existingDiary"])
 
     def test_original_chat_text_time_and_attachment_references_are_preserved(self):
         service = self.library()
@@ -172,6 +196,16 @@ class PlatformLibraryTests(unittest.TestCase):
         self.assertEqual(len(history["items"]), 2)
         self.assertIn(message["text"], history["text"])
         self.assertIn("这是回复", history["text"])
+
+    def test_multiple_real_receipts_are_separate_and_idempotent(self):
+        service = self.library()
+        msg = dict(id="m",channel="fixture",peer="11",time=1700000000,text="input")
+        refs = [service.archive_chat(msg,"part"+key,reply_time=1700000001,receipt_id=key)["reply"]["recordId"]
+                for key in ("41","42","41")]
+        self.assertEqual(refs[0],refs[2])
+        self.assertNotEqual(refs[0],refs[1])
+        rows = service.dispatch("sources", {"sourceRefs":refs[:2]})["items"]
+        self.assertEqual({row["data"]["channelMessageId"] for row in rows},{"41","42"})
 
     def test_independent_stop_start_and_code_reload_keep_database(self):
         self.login()

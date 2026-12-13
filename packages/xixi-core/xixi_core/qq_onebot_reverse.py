@@ -9,8 +9,9 @@ import socket
 import struct
 import time
 
+
 class IdleTimeout(TimeoutError):
-    """The reverse listener received no frame during this poll."""
+    """No frame received during this poll."""
 
 
 _PRIVATE=tuple(ipaddress.ip_network(x) for x in ('127.0.0.0/8','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
@@ -52,6 +53,7 @@ class ReverseConnection:
                 if op==8:raise ConnectionError('Reverse WS peer closed')
                 if op==9:self._send(10,data)
                 elif op!=10:raise ValueError('Invalid reverse control opcode')
+                if not started:raise IdleTimeout()
                 continue
             if op==1 and not started:started=True
             elif op!=0 or not started:raise ValueError('Reverse WS only accepts text')

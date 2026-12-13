@@ -1,7 +1,7 @@
 /* Platform module controls, using the original console's shared UI helpers. */
 'use strict';
 (() => {
- const busy=new Set();let modules=[],configId=null,polling=false,stopped=false;
+ const busy=new Set();let bridgeConfig={},modules=[],configId=null,polling=false,stopped=false;
  const stateLabel=item=>item.operation?({start:'启动中',stop:'停止中',reload:'重载中'}[item.operation]||'处理中'):({running:'运行中',stopped:'未启动',error:'异常'}[item.state]||'未知');
  const message=value=>typeof value==='string'?value:value?.message||JSON.stringify(value);
  function duration(value){if(!Number.isFinite(value))return '—';const minutes=Math.floor(value/60),hours=Math.floor(minutes/60);return hours?hours+' 时 '+minutes%60+' 分':minutes+' 分 '+Math.floor(value%60)+' 秒';}
@@ -33,6 +33,11 @@
    addAction(action==='stop'?'停用':'启用','toggle',()=>operate(item.id,action),pending||(action==='start'&&!!item.restart_required));
    if(item.reloadable)addAction('重载插件','reload',()=>operate(item.id,'reload'),pending||!!item.restart_required);
    addAction('配置','config',()=>openConfig(item));
+   if(item.id==='group_chat' && item.state==='running'){
+    const link=node('a','群聊设置与图库');
+    link.href='/api/modules/group_chat/ui';
+    actions.append(link);
+   }
    card.append(actions);
    const details=node('details');
    details.dataset.module=item.id;
@@ -68,6 +73,7 @@
    if(bridge.hidden){
     $('config-value').value=JSON.stringify(result.config,null,2);
    }else{
+    bridgeConfig=result.config;
     for(const field of bridge.elements)field.value=result.config[field.name]??(field.name==='mode'?'offline':'');
    }
    $('config-title').textContent=(item.name||item.id)+' · 配置';
@@ -84,10 +90,11 @@
   try{
    let config;
    if(configId==='message_bridge'){
-    config={};
+    config={...bridgeConfig};
     for(const field of $('bridge-settings').elements){
      const value=field.value.trim();
-     if(value)config[field.name]=field.name==='listenPort'?Number(value):value;
+     delete config[field.name];
+     if(value)config[field.name]=field.name==='listenPort'?Number(value):field.name==='extraOwnerIds'?value.split(/[,，\s]+/).filter(Boolean):value;
     }
    }else{
     config=JSON.parse($('config-value').value);

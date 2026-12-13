@@ -111,7 +111,9 @@ def create_app(core_app, *, auth_store=None):
         public = request.path in {"/login", "/health", "/healthz", "/api/auth/session", "/api/auth/login", "/v1/session", "/v1/login"}
         public = public or request.path.startswith("/static/")
         if not public and not (g.owner_session and g.owner_session["authenticated"]):
-            if request.path in {"/", "/modules", "/logs", "/status", "/status/history", "/assistant", "/library", "/prompts", "/models", "/persona", "/injections"}:
+            if request.path in {"/group-chat", "/group-chat/keys", "/model-channels", "/files/trash"}:
+                return redirect("/login?next=" + request.path, code=303)
+            if request.path in {"/", "/files", "/credentials", "/modules", "/logs", "/status", "/status/history", "/assistant", "/library", "/prompts", "/models", "/persona", "/injections"}:
                 return redirect("/login", code=303)
             raise AuthError("login_required", "请先登录主人账号。", 401)
 
@@ -205,6 +207,46 @@ def create_app(core_app, *, auth_store=None):
     def index():
         return console_page("overview")
 
+    @app.get("/group-chat")
+    def group_chat_page():
+        return core_app.manager.dispatch_http("group_chat", "GET", "/ui", request)
+
+    @app.get("/model-channels")
+    def model_channels_page():
+        return console_page("model_channels")
+
+    @app.get("/group-chat/keys")
+    @app.get("/api/modules/group_chat/keys-ui")
+    def group_keys_page():
+        return redirect("/model-channels", code=303)
+
+    @app.get("/api/model-catalog")
+    def model_catalog():
+        return jsonify(core_app.models.metadata())
+
+    @app.post("/api/model-catalog/<action>")
+    def model_catalog_action(action):
+        request.max_content_length = 24 * 1024
+        data = request.get_json()
+        if action == "discover" and isinstance(data, dict):
+            return jsonify(core_app.models.discover(data.get("source")))
+        if action == "test" and isinstance(data, dict):
+            return jsonify(core_app.models.test_binding(data.get("id")))
+        if action not in {"source", "binding", "toggle", "delete-binding", "delete-source"}:
+            raise PlatformError("unknown_action", "未知的模型配置操作。", 404)
+        return jsonify(core_app.models.save(action, data))
+
+    @app.route("/api/modules/group_chat/provider-keys", methods=["GET", "POST"])
+    def legacy_group_keys():
+        request.max_content_length = 16 * 1024
+        if request.method == "POST":
+            return jsonify(core_app.models.save("key", request.get_json()))
+        return jsonify(core_app.models.key_status())
+
+    @app.get("/files/trash")
+    def file_trash_page():
+        return console_page("trash")
+
     @app.get("/modules")
     def modules_page():
         return console_page("modules")
@@ -237,6 +279,35 @@ def create_app(core_app, *, auth_store=None):
     @app.get("/assistant")
     def assistant_page():
         return console_page("assistant")
+
+    @app.get("/credentials")
+    def credentials_page():
+        return console_page("credentials")
+
+    @app.route("/api/credentials", methods=["GET", "POST"])
+    def credentials_api():
+        vault = core_app.services.get("console.vault")
+        if request.method == "GET":
+            return jsonify({"items": vault.list_metadata()})
+        return jsonify(vault.put(request.get_json(silent=True) or {}))
+
+    @app.route("/api/credentials/<name>", methods=["DELETE"])
+    def credentials_delete_api(name):
+        return jsonify(core_app.models.delete_credential(name))
+
+    @app.get("/files")
+    def files_page():
+        return console_page("files")
+
+    @app.route("/v1/file-roots", methods=["GET"])
+    @app.route("/v1/files", methods=["GET", "POST"])
+    @app.route("/v1/files/<path:resource>", methods=["GET"])
+    @app.route("/v1/file-tree", methods=["GET"])
+    @app.route("/v1/file-tree/<path:resource>", methods=["GET", "POST", "PUT"])
+    @app.route("/v1/file-uploads", methods=["POST"])
+    @app.route("/v1/file-uploads/<path:resource>", methods=["GET", "POST", "PUT", "DELETE"])
+    def file_request(resource=None):
+        return core_app.services.get("files.gateway").forward(request)
 
     @app.get("/logs")
     def logs_page():
@@ -323,6 +394,10 @@ def create_app(core_app, *, auth_store=None):
         if not 1 <= limit <= 500:
             raise AuthError("limit_invalid", "日志条数范围是 1 至 500。")
         return jsonify(items=core_app.logs.list(limit=limit))
+
+    @app.delete("/api/modules/autonomy/wakeups/<wakeup_id>")
+    def cancel_autonomy_wakeup(wakeup_id):
+        return core_app.manager.dispatch_http("autonomy", "DELETE", "/wakeups", request)
 
     @app.route("/api/modules/<module_id>/", defaults={"path": ""}, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     @app.route("/api/modules/<module_id>/<path:path>", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])

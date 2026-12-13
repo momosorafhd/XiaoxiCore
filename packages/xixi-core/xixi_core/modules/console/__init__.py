@@ -1,13 +1,18 @@
-"""Template and static asset service for the owner console."""
+"""Reuse the existing owner console frontend, with platform-only navigation.
+
+Source files and their original hashes are recorded in legacy-sources.json.
+The shared gateway can reuse the login assets while this module is stopped.
+"""
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from ...platform.errors import PlatformError
+from .vault import CredentialVault
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 
 LOGIN_ASSET_NAMES = frozenset({"login.js", "style.css"})
-PAGES = ("overview", "modules", "logs", "status", "history", "login", "library", "prompts", "assistant", "models", "persona")
+PAGES = ("overview", "modules", "logs", "status", "history", "login", "library", "prompts", "assistant", "models", "persona", "files", "trash", "model_channels", "group_chat", "credentials")
 
 
 class ConsoleAssets:
@@ -63,10 +68,11 @@ class Module:
     def start(self, context):
         self.validate_config(context.config)
         context.services.provide("console.web", ConsoleAssets(service_links=context.config.get("serviceLinks", [])))
+        context.services.provide("console.vault", CredentialVault(context.data_dir))
 
     def stop(self):
         pass  # The context owns and removes the registered page service.
 
     def status(self):
-        return {"entry": "/", "pages": ["总览", "助手运行", "图书馆", "模型设置", "角色卡与注入", "原生提示", "模块管理", "资源监控", "历史统计", "运行日志"],
+        return {"entry": "/", "pages": ["总览", "助手运行", "图书馆", "模型设置", "角色卡与注入", "原生提示", "模块管理", "文件管理", "资源监控", "历史统计", "运行日志"],
                 "frontend": "legacy-console"}

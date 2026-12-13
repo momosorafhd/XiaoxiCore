@@ -7,7 +7,7 @@ import {ExistingDshBridge} from './existing-dsh.mjs';
 import {acquireExistingDataLease} from './existing-lease.mjs';
 import {createBridgeServer} from './server.mjs';
 export const name='xixi-existing-dsh-bridge';
-export const inject=['sessionController','agents','sessions','llm','tools','systemPrompt','agentDefaultModel','tokenMeter','agentPresets'];
+export const inject=['attachments','sessionController','agents','sessions','llm','tools','systemPrompt','agentDefaultModel','tokenMeter','agentPresets'];
 // Read exports from the actual executable's module graph, never from Core data
 // or user policy. Old unpatched hosts advertise zero and keep Legacy working.
 export async function loadNativePromptRenderCapabilities(hostRequire){
@@ -26,13 +26,15 @@ export async function apply(ctx,config={}){
   const options=JSON.parse(await readFile(configFile,'utf8'));
   if(typeof options.token!=='string'||options.token.length<24)throw Error('EXISTING_BRIDGE_MACHINE_TOKEN_REQUIRED');
   if(typeof options.root!=='string'||!isAbsolute(options.root))throw Error('EXISTING_BRIDGE_ABSOLUTE_DATA_REQUIRED');
-  const url=new URL(options.coreUrl??'http://127.0.0.1:18910');
+  const url=new URL(options.coreUrl??'http://127.0.0.1:8765');
   if(url.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||url.username||url.password||url.search||url.hash||url.pathname!=='/')throw Error('CORE_URL_MUST_BE_LOOPBACK_ORIGIN');
   const port=options.port??18766;
   if(!Number.isSafeInteger(port)||port<1024||port>65535)throw Error('INVALID_BRIDGE_PORT');
   // Resolve native helpers from the ACTUAL HOST executable, not the old snapshot dependencies.
   const hostRequire=createRequire(await realpath(process.argv[1]));
   const {defineTool}=await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools')).href);
+  const {createUserMessage}=await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href);
+  const webTools=await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tool-web')).href);
   const {COMPACTION_PRESENTATION_API:compactionPresentationApi}=await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-compaction-basic')).href);
   const nativePromptRenderCapabilities=await loadNativePromptRenderCapabilities(hostRequire);
   const {tryLockExclusive}=await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/node-addon-system/flock')).href);
@@ -42,10 +44,19 @@ export async function apply(ctx,config={}){
     if(!response.ok)throw Error(`CORE_CALLBACK_HTTP_${response.status}`);
     return response.json();
   };
-  const bridge=await ExistingDshBridge.open(ctx,{root:options.root,cwd:options.cwd,defineTool,dshVersion:hostPackage.version,compactionPresentationApi,nativePromptRenderCapabilities,
+  const bridge=await ExistingDshBridge.open(ctx,{root:options.root,cwd:options.cwd,defineTool,createUserMessage,dshVersion:hostPackage.version,compactionPresentationApi,nativePromptRenderCapabilities,dailyNativeTools:options.dailyNativeTools,
+    mountDailyWebTools:(scope,names)=>{
+      const search=names.includes('web_search'),fetch=names.includes('web_fetch');
+      const fork=scope.plugin({name:'xixi-daily-web-tools',inject:webTools.inject,apply(scoped){
+        if(search)webTools.applyWebSearchTool(scoped,10,10,800,60000,fetch);
+        if(fetch)webTools.applyWebFetchTool(scoped,webTools.DEFAULT_WEB_TOOL_TIMEOUT_MS,webTools.DEFAULT_FETCH_MAX_OUTPUT_CHARS);
+      }});
+      return ()=>fork.dispose();
+    },
     acquireLease:root=>acquireExistingDataLease(root,tryLockExclusive),
     validationModel:options.validationModel==='loopback-fixture'?'loopback-fixture':undefined,
-    callback:(body,signal)=>callback('/api/bridge/tool',body,signal)});
+    callback:(body,signal)=>callback('/api/bridge/tool',body,signal),
+    eventCallback:options.publishEvents===false?undefined:body=>callback('/api/bridge/event',body)});
   const server=createBridgeServer(bridge,{token:options.token});
   try{await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});}
   catch(e){await bridge.close();throw e;}

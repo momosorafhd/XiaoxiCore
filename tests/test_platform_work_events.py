@@ -1,6 +1,5 @@
 """Worker persistence and the DSH callback contract without an external model."""
 from contextlib import closing
-import json
 import logging
 from pathlib import Path
 import sqlite3
@@ -35,6 +34,7 @@ class SyntheticWorkBridge:
         self.entered = Event()
         self.release = Event()
         self.artifact_writer = None
+        self.reminders = []
 
     def freeze_work(self, task_id, work):
         return {"specification": {"id": "work-" + task_id, "model": self.model, "kind": "work"}, "text": work["objective"]}
@@ -49,6 +49,9 @@ class SyntheticWorkBridge:
             self.artifact_writer(frozen["specification"]["id"], {"name": "背景结果", "text": "正文"}, "artifact-write")
         return "异" * 5000
 
+    def remind_work(self, session, notice_id, text):
+        self.reminders.append((session, notice_id, text))
+
 
 class WorkEventsTests(unittest.TestCase):
     def setUp(self):
@@ -62,7 +65,7 @@ class WorkEventsTests(unittest.TestCase):
         self.worker = WorkEvents(self.context, self.events.append)
         self.worker.start()
         self.addCleanup(self.worker.stop)
-        self.origin = {"sessionId": "daily-owner", "channel": "test", "peer": "synthetic-owner"}
+        self.origin = {"sessionId": "think-owner", "kind": "think", "channel": "test", "peer": "synthetic-owner"}
 
     def wait(self, test):
         deadline = time.monotonic() + 3
@@ -75,15 +78,26 @@ class WorkEventsTests(unittest.TestCase):
     def test_callback_frozen_work_artifact_and_full_paged_result(self):
         worker = self.worker
         bridge = DshService(None, "dsh", "synthetic-token-not-production", self.context, 3)
-        self.context.services["assistant"] = worker
+        self.context.services["assistant"] = SimpleNamespace(
+            active_origin=lambda *_: {key: self.origin[key] for key in ("channel", "peer")},
+            submit_background_task=worker.submit_background_task, read_task_result=worker.read_task_result,
+            read_task_artifact=worker.read_task_artifact,
+        )
         worker.set_running(True)
-        callback = {"sessionKind": "daily", "sessionId": self.origin["sessionId"], "requestId": "native-tool-1",
+        callback = {"sessionKind": "think", "sessionId": self.origin["sessionId"], "inputId": "think-test", "requestId": "native-tool-1",
                     "tool": "task_create", "args": {"title": "测试工作", "objective": "独立调查"},
                     "origin": {key: self.origin[key] for key in ("channel", "peer")}}
+        self.assertFalse(bridge.handle_tool({**callback, "sessionKind": "daily"})["ok"])
+        with self.assertRaisesRegex(ValueError, "只有思考对话"):
+            worker.submit_background_task(callback["args"], request_id="daily", origin={**self.origin, "kind": "daily"})
         created = bridge.handle_tool(callback)["data"]
         self.assertTrue(self.bridge.entered.wait(2))
         self.assertTrue(worker.busy())
+        worker.require_active_session(created["sessionId"])
+        with self.assertRaises(PlatformError):
+            worker.require_active_session("different-session")
         self.assertEqual(created["state"], "queued")
+        self.assertEqual((created["expectedMinutes"], created["reasoningEffort"]), (30, "medium"))
         self.assertEqual(bridge.handle_tool(callback)["data"]["id"], created["id"])
         self.assertFalse(bridge.handle_tool({**callback, "args": {"objective": "修改后的目标"}})["ok"])
         self.bridge.model = "new-model"
@@ -96,7 +110,14 @@ class WorkEventsTests(unittest.TestCase):
         self.assertEqual((event["channel"], event["peer"]), ("test", "synthetic-owner"))
         result = event["event"]
         self.assertEqual(event["kind"], "task_result")
+        self.assertEqual(event["target"], "think")
         self.assertTrue(result["summaryTruncated"])
+        for tool, args in (
+            ("task_status", {"taskId": created["id"]}),
+            ("task_result_read", {"taskId": created["id"]}),
+            ("task_artifact_read", {"artifactRef": result["artifactRefs"][0]}),
+        ):
+            self.assertFalse(bridge.handle_tool({**callback, "sessionKind": "daily", "tool": tool, "args": args})["ok"])
         first = bridge.handle_tool({**callback, "tool": "task_result_read", "args": {"taskId": created["id"], "limit": 50}})["data"]
         self.assertEqual(first["sha256"], result["sha256"])
         self.assertEqual(first["nextOffset"], 50)
@@ -106,11 +127,34 @@ class WorkEventsTests(unittest.TestCase):
             page = worker.read_task_result(created["id"], offset, 16000)
             pages.append(page["text"])
             offset = page["nextOffset"]
-        self.assertEqual(json.loads("".join(pages))["summary"], "异" * 5000)
+        self.assertEqual("".join(pages), "异" * 5000)
+        self.assertEqual(worker.read_task_result(result["resultRef"], limit=50), first)
+        bad_ref = bridge.handle_tool({**callback, "tool": "task_artifact_read",
+                                     "args": {"artifactRef": result["resultRef"]}})
+        self.assertFalse(bad_ref["ok"])
+        self.assertIn("task_result_read", bad_ref["error"])
         artifact = worker.read_task_artifact({"artifactRef": result["artifactRefs"][0]})
         self.assertEqual(artifact["text"], "正文")
         self.assertNotEqual(artifact["sha256"], result["sha256"])
         self.assertFalse(bridge.handle_tool({**callback, "sessionKind": "work"})["ok"])
+
+    def test_work_deadline_reminds_both_layers_without_cancelling_and_returns_to_think(self):
+        self.worker.set_running(True)
+        task = self.worker.submit_background_task({"objective": "耗时调查", "expectedMinutes": 1, "reasoningEffort": "high"},
+                                                  request_id="think-work", origin={**self.origin, "kind": "think"})
+        self.assertTrue(self.bridge.entered.wait(2))
+        with self.worker._condition, self.worker._db:
+            self.worker._db.execute("UPDATE system_events SET due=?", (time.time() - 1,))
+            self.worker._condition.notify_all()
+        self.wait(lambda: self.bridge.reminders and self.events)
+        self.assertEqual(len(self.bridge.reminders), 1)
+        self.assertEqual(self.bridge.reminders[0][0], task["sessionId"])
+        self.assertEqual(self.events[0]["target"], "think")
+        self.assertEqual(self.events[0]["event"]["taskId"], task["id"])
+        self.assertEqual(self.worker.task_status(task["id"])["state"], "running")
+        self.bridge.release.set()
+        self.wait(lambda: len(self.events) == 2)
+        self.assertEqual((self.events[1]["kind"], self.events[1]["target"]), ("task_result", "think"))
 
     def test_restart_replays_pending_events_and_never_restarts_running_work(self):
         now = time.time()

@@ -19,10 +19,12 @@ function activeToolNames(context,config){
   const view=context.toolSet?.view?.(context.agent);
   return new Set(view?.keys?.()??config.toolScopes??[]);
 }
-function assertMinimalTools(assembly,names){
+const DAILY_WEB_GUIDANCE=new Set(['tool:web_search','tool:web_fetch']);
+function assertMinimalTools(assembly,names,keepDailyWeb){
   for(const section of assembly.sections??[]){
     if(!section.text?.trim())continue;
     if(['tools:ptc-only','tools:sdk'].includes(section.name))fail('CORE_UNSUPPORTED_TOOL_EXECUTOR',section.name);
+    if(keepDailyWeb&&DAILY_WEB_GUIDANCE.has(section.name))continue;
     const needs=TOOL_GUIDANCE.get(section.name);
     if(needs?.some(name=>names.has(name)))fail('CORE_MINIMAL_ACTIVE_NATIVE_TOOL_GUIDANCE',section.name);
     if(!needs&&isToolProtocolSection(section.name))fail('CORE_UNSUPPORTED_TOOL_GUIDANCE',section.name);
@@ -64,7 +66,15 @@ export function installCorePrompt(scoped,agent,config,observed=()=>{},hostCapabi
       const assembly=await next();
       let sections=assembly.sections;
       if(preset==='standard')sections=overrideStandardSections(sections,policy.standard.overrides);
-      else assertMinimalTools(assembly,activeToolNames(context,config));
+      else {
+        const keepDailyWeb=config.platformLibraryTools&&config.kind==='daily';
+        assertMinimalTools(assembly,activeToolNames(context,config),keepDailyWeb);
+        if(keepDailyWeb){
+          const guidance=sections.filter(s=>DAILY_WEB_GUIDANCE.has(s.name)&&s.text?.trim()).map(s=>s.text);
+          if(guidance.length)sections=sections.map(s=>s.name==='deployment:persona-prefix'
+            ? {...s,text:[s.text,...guidance].join('\n\n')} : s);
+        }
+      }
       const effectiveSections=preset==='minimal'?sections.filter(s=>s.name==='deployment:persona-prefix'):sections;
       const effective=renderNativeSections(effectiveSections,assembly.variables);
       observed({promptPolicyVersion:1,agentPreset:preset,selectedCoreModeSection:modes[0]??null,

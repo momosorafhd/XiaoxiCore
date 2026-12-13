@@ -16,7 +16,7 @@ from xixi_core.platform.app import CoreApp
 
 class PlatformAcceptance(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="xiaoxi-platform-acceptance-")
+        self.temp = tempfile.TemporaryDirectory(prefix="xixi-stage2-acceptance-")
         self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
         self.plugin = self.root / "plugins" / "example"

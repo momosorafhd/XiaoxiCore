@@ -1,4 +1,9 @@
-"""SQLite library and archive helpers."""
+"""Library-owned local development storage for original conversations.
+
+This is an explicit development adapter, not a claim of connectivity to the
+existing xixi-admin Library. Its additive tables do not alter any classification.
+A production transport must implement the same append/read/receipt contract.
+"""
 from contextlib import contextmanager
 import hashlib
 import datetime as dt

@@ -1,7 +1,14 @@
 """Per-calendar-day review coverage; a global queue cursor cannot cover several days."""
+import datetime as dt
 import hashlib
 import uuid
+from zoneinfo import ZoneInfo
 from .store import encode, decode
+
+
+def fingerprint(messages):
+    stable = [{k: m.get(k) for k in ('id', 'source', 'text', 'sentAt')} for m in messages]
+    return hashlib.sha256(encode(sorted(stable, key=lambda m: m['id'])).encode()).hexdigest()
 
 
 class DreamsMixin:
@@ -76,3 +83,59 @@ class DreamsMixin:
             raise ValueError('做梦 stageSummaries 需要两份完整正文')
         current = payload.get('currentStageSummaries', {'version': 0})
         return dict(content, expectedVersion=current['version'])
+
+    def validate_dream_summaries(self, payload, result):
+        update = self._dream_summary_update(payload, result)
+        if update is not None:
+            self._prepare_stage_summary_update(update, 'dream-stage-summary:' + payload['id'],
+                                               payload['id'], payload.get('stageSummaryMaxChars'))
+        return update
+
+    def _publish_dream_summaries(self, payload):
+        # Recovery and normal completion both call mark_dream_covered only after
+        # Library proves this exact frozen result was committed.
+        batch = self.store.one('SELECT result FROM maintenance WHERE id=?', (payload['id'],))
+        result = decode(batch['result'], {}) if batch else {}
+        update = self._dream_summary_update(payload, result)
+        if update is not None:
+            self._commit_stage_summaries(update, 'dream-stage-summary:' + payload['id'],
+                                         payload['id'], payload.get('stageSummaryMaxChars'))
+
+    def migrate_dream_coverage(self):
+        with self.store.tx():
+            if self.store.get('dream_coverage_migrated'):
+                return
+            for batch in self.store.all("SELECT * FROM maintenance WHERE kind='dream' AND phase='completed' ORDER BY created,id"):
+                payload = self.store.get('batch:' + batch['id'])
+                if payload:
+                    timezone = payload.get('timezone', self.config['timezone'])
+                    self.store.execute('INSERT OR REPLACE INTO dream_coverage VALUES(?,?,?,?)',
+                                       (timezone, batch['day'], payload.get('sourceFingerprint') or fingerprint(payload.get('sourceMessages',[])), batch['id']))
+            self.store.put('dream_coverage_migrated', True)
+
+    def next_dream(self, config, max_seq):
+        from .core import parse_time
+        timezone = config['timezone']
+        tz = ZoneInfo(timezone)
+        cutoff = self.clock()
+        today = dt.datetime.fromtimestamp(cutoff, tz).date().isoformat()
+        days = set()
+        for row in self.store.all("SELECT sent_at FROM inputs WHERE state IN ('processed','failed') AND seq<=?", (max_seq,)):
+            days.add(dt.datetime.fromtimestamp(parse_time(row['sent_at']), tz).date().isoformat())
+        for row in self.store.all("SELECT created FROM outbound WHERE state IN ('accepted','delivered') AND created<=? AND request_id NOT LIKE 'alert:%'", (cutoff,)):
+            days.add(dt.datetime.fromtimestamp(row['created'], tz).date().isoformat())
+        for day in sorted(day for day in days if day <= today):
+            candidate = {'conversation': self.conversation_id, 'kind': 'dream', 'from_seq': 1,
+                         'to_seq': max_seq, 'created': cutoff, 'day': day, 'timezone': timezone}
+            sources = self.fixed_messages(candidate)
+            digest = fingerprint(sources)
+            old = self.store.one('SELECT fingerprint FROM dream_coverage WHERE timezone=? AND day=?', (timezone, day))
+            if sources and (not old or old['fingerprint'] != digest):
+                return {'day': day, 'timezone': timezone, 'fingerprint': digest}
+        return None
+
+    def mark_dream_covered(self, payload):
+        self._publish_dream_summaries(payload)
+        timezone = payload.get('timezone', self.config['timezone'])
+        self.store.execute('INSERT INTO dream_coverage VALUES(?,?,?,?) ON CONFLICT(timezone,day) DO UPDATE SET fingerprint=excluded.fingerprint,batch_id=excluded.batch_id',
+                           (timezone, payload['day'], payload.get('sourceFingerprint') or fingerprint(payload.get('sourceMessages',[])), payload['id']))

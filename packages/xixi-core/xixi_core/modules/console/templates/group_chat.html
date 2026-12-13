@@ -1,0 +1,48 @@
+{% extends 'base.html' %}{% set active='group-chat' %}{% set page='group-chat' %}
+{% block title %}群聊设置 · 小希管理台{% endblock %}
+{% block final_styles %}<link rel="stylesheet" href="{{request.script_root}}/api/modules/group_chat/style.css">{% endblock %}
+{% block scripts %}<script type="module" src="{{request.script_root}}/api/modules/group_chat/app.js"></script>{% endblock %}
+{% block content %}{{heading('群聊设置','工作空间')}}
+<div class="group-settings">
+    <nav class="page-links" aria-label="群聊设置分区"><a href="#basic">基础设置与群规则</a><a href="#answers">回答与查证</a><a href="#drawing">绘图</a><a href="#image-archive">生图存档</a><a class="channels-link" href="{{request.script_root}}/model-channels">模型渠道与 API Key ↗</a></nav>
+    <form id="settings">
+      <div class="toolbar">
+        <button id="save" type="submit" disabled>保存设置</button>
+        <button id="reload" type="button" disabled>重新读取</button>
+        <p id="status" role="status">正在读取插件设置…</p>
+      </div>
+      <div id="fields"></div>
+    </form>
+    <section class="panel" id="image-archive" aria-labelledby="archive-title">
+      <h2 id="archive-title">生图存档</h2>
+      <p class="muted">下载全部会把原图复制到通讯目录的「小希生图」。</p>
+      <div class="archive-actions">
+        <button id="archive-export-all" type="button" disabled>下载全部到通讯目录</button>
+        <button id="archive-delete-all" type="button" disabled>删除全部存档</button>
+        <button id="archive-refresh" type="button">刷新存档</button>
+        <button id="archive-prev" type="button" disabled>上一页</button>
+        <button id="archive-next" type="button" disabled>下一页</button>
+        <span id="archive-page"></span>
+      </div>
+      <p id="archive-status" role="status">正在读取存档…</p>
+      <div class="archive-grid" id="archive-items"></div>
+    </section>
+    <dialog class="archive-preview" id="reference-preview" aria-label="参考图原图">
+      <form method="dialog"><button>关闭原图</button></form>
+      <img alt="参考图原图">
+    </dialog>
+    <dialog class="archive-preview" id="archive-preview">
+      <form method="dialog"><button>关闭预览</button></form>
+      <p role="status"></p>
+      <img alt="生图成品预览" hidden>
+    </dialog>
+    <dialog id="archive-confirm-delete" aria-labelledby="archive-delete-title">
+      <h2 id="archive-delete-title">删除全部生图存档？</h2>
+      <p>图库里的所有图片将被永久删除。通讯目录中的副本可继续取用。</p>
+      <form method="dialog" class="archive-actions">
+        <button value="cancel" autofocus>取消</button>
+        <button value="delete">确认删除全部</button>
+      </form>
+    </dialog>
+</div>
+{% endblock %}

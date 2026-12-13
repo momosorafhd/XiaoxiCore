@@ -1,4 +1,10 @@
-"""Read-only Linux telemetry."""
+"""Read-only Linux telemetry.
+
+Adapted from the stage-1 server-admin console/systemstatus.py archive.
+Source SHA256: 2ade43a230fa89f9bbc544ed1062594de4264a59de8e8e48fee0669894c5e8b1
+Local support imports, snapshot caching, bounded collection wait and history
+labels are adapted.
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone

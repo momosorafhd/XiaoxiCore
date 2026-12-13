@@ -3,7 +3,11 @@ import json
 from pathlib import Path
 import sys
 
-from library_v04_encoder import LocalBGE
+_here = Path(__file__).resolve().parent
+sys.path = [p for p in sys.path if Path(p or ".").resolve() != _here]
+sys.path.insert(0, str(_here.parent))
+
+from xixi_core.library_v04_encoder import LocalBGE
 
 
 def main():

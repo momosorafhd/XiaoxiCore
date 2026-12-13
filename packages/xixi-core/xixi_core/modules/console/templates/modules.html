@@ -11,7 +11,8 @@
 <div class="section-head"><h2 id="config-title">模块配置</h2><button type="button" class="secondary" id="close-config">关闭</button></div>
 <p id="config-caption" class="muted"></p>
 <fieldset id="bridge-settings" hidden disabled><legend>主人私聊</legend>
-<label>主人 QQ（私聊白名单，仅一位）<input name="ownerId" inputmode="numeric" pattern="[1-9][0-9]*" autocomplete="off"></label>
+<label>主人 QQ（主账号）<input name="ownerId" inputmode="numeric" pattern="[1-9][0-9]*" autocomplete="off"></label>
+<label>其他主人 QQ（多个账号用逗号分隔）<input name="extraOwnerIds" autocomplete="off"></label>
 <label>机器人 QQ<input name="botId" inputmode="numeric" pattern="[1-9][0-9]*" autocomplete="off"></label>
 <label>消息桥模式<select name="mode"><option value="offline">离线</option><option value="onebot_reverse">接收 OneBot 反向连接</option></select></label>
 <label>监听地址<input name="listenHost" placeholder="127.0.0.1"></label>

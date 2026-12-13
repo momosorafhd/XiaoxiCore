@@ -42,6 +42,20 @@ class LibraryService:
     def dream_memories(self):
         return self._backend.query({"kind": "memory", "limit": 100})
 
+    def dream_revision_snapshot(self, item_ids):
+        """Read the current versions of the active memories named by the dream."""
+        identifiers = dict.fromkeys(text(item_id, "记忆编号", maximum=200) for item_id in item_ids)
+        items = []
+        for item_id in identifiers:
+            try:
+                record = self.read(item_id)
+            except ValueError:
+                continue
+            item = record["item"]
+            if item["status"] == "active":
+                items.append(item)
+        return items
+
     def dream_diary(self, day=None):
         day = day or datetime.now(self.timezone).date().isoformat()
         return {"day": day, **self._backend.prepare_dream({"day": day})}
@@ -59,7 +73,7 @@ class LibraryService:
 
     @staticmethod
     def validate_dream_output(memories, diary, *, existing_memories, source_ids):
-        """Check model content against the exact source and memory snapshots it saw."""
+        """Check model content against the allowed sources and current memory versions."""
         if not isinstance(memories, list) or not isinstance(diary, dict):
             raise ValueError("做梦结果需要 memories 数组和 diary 对象")
         if set(diary) - {"day", "title", "body", "sourceRefs", "expectedVersion"}:
@@ -81,7 +95,7 @@ class LibraryService:
                 previous = originals.get(item_id)
                 expected = integer(entry.get("expectedVersion"), "expectedVersion", 1, 1000000000)
                 if not previous or expected != previous["version"] or item_id in revised:
-                    raise ValueError("做梦修订必须引用本批已展示的编号与版本，且每个编号仅修改一次")
+                    raise ValueError("做梦修订必须引用本批核对的有效记忆编号与当前版本，且每个编号仅修改一次")
                 revised.add(item_id)
                 for field in ("category", "title", "summary", "tags", "aliases", "sourceRefs"):
                     entry.setdefault(field, previous[field])
@@ -150,7 +164,7 @@ class LibraryService:
         batch["existingMemories"] = list(snapshots.values())
         return self._backend.apply_dream(batch, {"memories": entries, "diary": diary}, require_memory_sources=False)
 
-    def archive_chat(self, message, reply=None, *, reply_time=None):
+    def archive_chat(self, message, reply=None, *, reply_time=None, receipt_id=None):
         if not isinstance(message, dict):
             raise ValueError("原话消息须为对象")
         message_id = text(message.get("id"), "id", maximum=300)
@@ -171,6 +185,9 @@ class LibraryService:
         with self._archive_lock:
             result = {"input": archive.append_message(incoming, "platform-input-" + identity)}
             if reply is not None:
+                if receipt_id is not None:
+                    receipt_id = text(str(receipt_id), "渠道回执", maximum=300)
+                    identity = fingerprint([channel, peer, message_id, receipt_id])
                 reply_id = "reply-" + identity
                 # A resend check reuses the stored reply timestamp when no time was provided.
                 if reply_time is None:
@@ -178,8 +195,10 @@ class LibraryService:
                     replied_at = previous[0]["sentAt"] if previous else datetime.now(timezone.utc).isoformat()
                 else:
                     replied_at = _timestamp(reply_time)
-                outgoing = dict(common, id=reply_id, direction="outbound", sender="小希", text=reply,
+                outgoing = dict(common, id=reply_id, direction="outbound", sender="助手", text=reply,
                                 sentAt=replied_at, receivedAt=replied_at, replyTo=result["input"]["recordId"])
+                if receipt_id is not None:
+                    outgoing["channelMessageId"] = receipt_id
                 result["reply"] = archive.append_message(outgoing, "platform-reply-" + identity)
         return result
 

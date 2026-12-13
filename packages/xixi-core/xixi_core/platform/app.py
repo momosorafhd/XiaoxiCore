@@ -11,6 +11,10 @@ from .errors import PlatformError
 from .logs import LogStore
 from .manager import ModuleManager
 
+from .model_catalog import ModelCatalog
+from .model_runtime import ModelBindings
+from .registry import OwnerGate
+
 
 VERSION = "0.4.0"
 
@@ -35,6 +39,10 @@ class CoreApp:
             self.manager = ModuleManager(self.config, self.data_dir, self.logs,
                                          builtins=builtins, drain_timeout=drain_timeout)
             self.services = self.manager.services
+            self.models = ModelCatalog(self.data_dir)
+            self._model_gate = OwnerGate("platform")
+            self.services.provide(self._model_gate, "models.bindings", ModelBindings(self.models))
+            self._model_gate.open()
             self.events = self.manager.events
         except BaseException:
             if self.logs is not None:
@@ -74,6 +82,8 @@ class CoreApp:
         self._closed = True
         try:
             self._shutdown_errors = self.manager.close()
+            self._model_gate.seal()
+            self.services.remove(self._model_gate)
             self.logs.logger().info("Core 平台已退出%s", "，存在未清理资源" if self._shutdown_errors else "")
             return self._shutdown_errors
         finally:

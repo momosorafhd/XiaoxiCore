@@ -6,7 +6,7 @@ from .model_settings import bounded_id, normalize_binding
 
 DEFAULT = {
     'threshold': 0.66, 'idleSeconds': 1800, 'sleepSeconds': 7200,
-    'roleCard': '你是小希，主人的私人助手。保持诚实，必要时主动查阅原话与记忆。',
+    'roleCard': '你是主人的私人助手。保持诚实，必要时主动查阅原话与记忆。',
     'rules': '只处理主人私聊。新输入含真实时间与来源；工具错误可修正重试。没有自动记忆召回。',
     'timezone': 'Etc/UTC', 'historyLimit': 100, 'selectedOriginalLimit': 12,
     'handoffMaxChars': 12000, 'taskConcurrency': 2, 'stageSummaryMaxChars': 20000,

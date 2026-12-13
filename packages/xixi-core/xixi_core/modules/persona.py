@@ -1,12 +1,13 @@
 """Core persona storage and model-facing assembly for platform sessions."""
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import sqlite3
 import threading
 import time
 
 from xixi_core.config import DEFAULT
 from xixi_core.dreams import DreamsMixin
-from xixi_core.injections import BY_ID, Injections
+from xixi_core.injections import BY_ID, DEFAULTS, Injections
 from xixi_core.platform.errors import PlatformError
 from xixi_core.privacy import private_sqlite
 from xixi_core.store import Store
@@ -41,6 +42,15 @@ class PersonaDatabase(Store):
 
 
 class PlatformInjections(Injections):
+    default_items = DEFAULTS
+
+    def _item(self, row):
+        item = super()._item(row)
+        if item["id"] == "daily.role":
+            other = [kind for kind in item["sessionKinds"] if kind in ("idle", "dream")]
+            item.update(sessionKinds=["daily", "think", *other])
+        return item
+
     def _values(self, kind, input, context, snapshot=None, trace=None):
         values, case, raw = super()._values(kind, input, context, snapshot, trace)
         values["runtime"] = context.get("runtime", "")
@@ -66,7 +76,7 @@ class PlatformInjections(Injections):
                 reply = {}
             values = {
                 "sender": sender, "source": source, "messageId": record.get("id", record.get("messageId", "")),
-                "sentAt": record.get("sentAt", record.get("sent_at", "")), "receivedAt": record.get("receivedAt", ""),
+                "sentAt": _local_time(record.get("sentAt", record.get("sent_at", ""))), "receivedAt": record.get("receivedAt", ""),
                 "channel": record.get("channel", ""), "text": record.get("text", ""),
                 "attachments": record.get("attachments", []), "replyId": reply.get("messageId", ""),
                 "replyText": reply.get("text", ""), "replySentAt": reply.get("sentAt", ""),
@@ -172,6 +182,9 @@ class PersonaStore(DreamsMixin):
     def session_sections(self, kind="daily", *, agent_preset="standard", context=None, runtime="existing"):
         with self.store.lock:
             bundle = self.injections.render_bundle(kind, context=self._context(context, runtime), agentPreset=agent_preset)
+            if kind == "think":
+                return [dict(section, placement="system") for section in bundle["promptSections"]
+                        if section["id"] in {"daily.role", "initial.environment", "stage.summaries", "think.instructions"}]
             return [section for section in bundle["promptSections"]
                     if section["placement"] in {"system", "start"} and _active(section["id"]) and section["id"] not in _DYNAMIC_TEMPLATES]
 
@@ -227,24 +240,43 @@ def _describe(item):
     if item["id"] in _DYNAMIC_TEMPLATES:
         return dict(item, effectScope="next_delivery", inputOnly=True, runtimeHint=_RUNTIME_HINTS[item["id"]])
     if item["id"].startswith("event."):
-        hint = "中断或跳过后，随同一渠道和主人的下一条真实输入递交，也可由外部提交恢复事件。" if item["id"] == "event.recovery" else "对应系统事件进入当前日常会话时使用。"
+        hint = {
+            "event.recovery": "中断或跳过后，随同一渠道和主人的下一条真实输入递交，也可由外部提交恢复事件。",
+            "event.idle_tick": "自主活动插件在闲时唤醒思考对话时使用。",
+            "event.wakeup": "自设闹钟投递给常规或思考对话时使用。",
+        }.get(item["id"], "对应系统事件进入当前日常会话时使用。")
         return dict(item, inputOnly=True, runtimeHint=hint)
     if item["id"] in _RUNTIME_HINTS:
         return dict(item, runtimeHint=_RUNTIME_HINTS[item["id"]])
+    if item["id"] == "think.instructions":
+        return dict(item, runtimeHint="新思考对话创建时与角色卡、运行环境、阶段认识一起注入，换聊或做梦后重建。")
     return item
+
+
+def _local_time(value):
+    try:
+        moment = (datetime.fromtimestamp(value, timezone.utc) if isinstance(value, (int, float))
+                  else datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+        if moment.tzinfo is None:
+            return value
+        return moment.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d %H:%M")
+    except (ValueError, OSError, OverflowError):
+        return value
 
 
 def _input(message):
     if message is None:
         return None
-    sent_at = datetime.fromtimestamp(message["time"], timezone.utc).isoformat()
+    sent_at = _local_time(message["time"])
     received = message.get("receivedAt") or "未记录"
     source = message.get("source", "owner")
     item = {"id": message["id"], "source": source, "sender": message.get("sender", source), "sentAt": sent_at,
             "receivedAt": received, "channel": message["channel"], "text": message["text"],
             "attachments": []}
     if isinstance(message.get("event"), dict):
-        item["event"] = message["event"]
+        item["event"] = dict(message["event"])
+        if "dueAt" in item["event"]:
+            item["event"]["dueAt"] = _local_time(item["event"]["dueAt"])
     reply = message.get("replyTo")
     for attachment in message.get("attachments", []):
         data = attachment.get("data") if isinstance(attachment, dict) else None
@@ -261,7 +293,7 @@ def _input(message):
         ref = data.get("file_id") or data.get("file") or data.get("id") or data.get("url") or data.get("qq", "")
         item["attachments"].append({"type": kind, "name": name, "ref": ref})
     if reply:
-        item["replyTo"] = {**reply, "sentAt": reply.get("sentAt") or "时间未提供",
+        item["replyTo"] = {**reply, "sentAt": _local_time(reply.get("sentAt")) or "时间未提供",
                            "text": reply.get("text") or "原文未随消息提供"}
     return item
 

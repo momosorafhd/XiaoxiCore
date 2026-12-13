@@ -1,7 +1,7 @@
 """All business plugins on production entry points with an isolated OneBot peer.
 
 The default model adapter is local. XIXI_FIXTURE_SYNTHETIC_DSH=1 selects only
-the stage 3/4 loopback DSH fixture, whose provider returns scripted responses.
+the loopback DSH fixture, whose provider returns scripted responses.
 """
 from pathlib import Path
 import json
@@ -54,7 +54,7 @@ class BusinessFlowTests(unittest.TestCase):
                 AuthStore.initialize(auth, password=os.urandom(24).hex())
                 http = create_app(app, auth_store=AuthStore(auth)).test_client()
                 self.assertEqual(http.post("/api/bridge/tool", json={}, headers={
-                    "X-Forwarded-For":"192.0.2.1"}).status_code, 403)
+                    "X-Forwarded-For":"192.168.0.1"}).status_code, 403)
                 self.assertEqual(http.post("/api/bridge/tool", json={}).status_code, 401)
                 stamp = int(time.time())
                 initial = event(41, stamp, text="synthetic first turn")
@@ -72,6 +72,23 @@ class BusinessFlowTests(unittest.TestCase):
                     self.assertTrue(params["message"][0]["data"]["text"])
                     replies.append(params["message"][0]["data"]["text"])
                     return {"message_id":100 + len(replies)}
+                if not real_dsh:
+                    # The isolated model explicitly invokes send_message. Final text alone is silent.
+                    from unittest.mock import patch
+                    from xixi_core.runtime import MockRuntime
+                    original_deliver = MockRuntime.deliver
+                    def scripted(runtime, session, envelope):
+                        result = original_deliver(runtime, session, envelope)
+                        turn = envelope["inputId"]
+                        response = app.services.get("dsh_bridge").handle_tool(dict(sessionKind="daily",
+                            sessionId=session, inputId=turn, requestId=turn+"-send", tool="send_message",
+                            origin={"channel":"onebot:22","peer":"11"}, args={"text":result["text"]}))
+                        if not response["ok"]:
+                            raise AssertionError(response)
+                        return result
+                    patcher = patch.object(MockRuntime, "deliver", scripted)
+                    patcher.start()
+                    self.addCleanup(patcher.stop)
                 peer = Peer(port,token,onebot)
                 try:
                     wait_for(lambda:channel.status()["connected"])

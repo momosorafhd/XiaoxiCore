@@ -7,7 +7,7 @@ import { BridgeStore } from './store.mjs';
 import { configuredSystemText, installCorePrompt, normalizeNativeCompaction } from './core-prompt.mjs';
 import { KeyedSerial, claim, snapshot, canonicalJSON } from './coordination.mjs';
 import { IsolatedOperations } from './isolated.mjs';
-import { definitions } from './tool-definitions.mjs';
+import { definitions, PLATFORM_AUTONOMY_TOOLS, PLATFORM_DIALOGUE_TOOLS } from './tool-definitions.mjs';
 import { safeModelCatalog } from './native-settings.mjs';
 import { normalizePromptPolicy, renderPresentationTemplate, RUNTIME_PRESENTATION_PRODUCERS, promptPolicyCapabilities as safePromptPolicyCapabilities } from './prompt-policy.mjs';
 import { normalizeFragments } from './context.mjs';
@@ -16,11 +16,16 @@ import { validateLibraryMode, isLibraryToolName, requireAvailableMaintenance } f
 
 const READ_NAMES = Object.keys(definitions).filter(n => /^(?:memory_search|library_(?:search|list|get|glossary|diary|sources|chat_history|chat_search|schema|sql|query|terms|read)|history_|task_(?:status|result_read|artifact_read))/.test(n));
 const TERMINAL = new Set(['completed','failed','stopped','quarantined']);
-const PLATFORM_LIBRARY_TOOLS = ['library_search','library_read','library_record'];
+const PLATFORM_LIBRARY_WRITE_TOOLS = ['library_record','library_revise','library_mark_delete','library_cancel_delete'];
+const PLATFORM_LIBRARY_TOOLS = ['library_search','library_read',...PLATFORM_LIBRARY_WRITE_TOOLS];
 const TASK_READ_TOOLS = ['task_status','task_result_read','task_artifact_read'];
+const PLATFORM_MEDIA_TOOLS = ['send_image','send_file'];
+const PLATFORM_OUTBOUND_TOOLS = new Set(['send_message',...PLATFORM_MEDIA_TOOLS]);
 const PLATFORM_ASSISTANT_TOOLS = {
-  daily:['task_create','task_cancel',...TASK_READ_TOOLS],
-  work:[...TASK_READ_TOOLS,'task_artifact_write'],
+  daily:['send_message',...PLATFORM_MEDIA_TOOLS,'ask_think','notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
+  think:['send_message',...PLATFORM_MEDIA_TOOLS,'message_daily','task_create','task_cancel','task_list','session_list','session_read',...TASK_READ_TOOLS,'notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
+  work:[...TASK_READ_TOOLS,'task_artifact_write',...PLATFORM_MEDIA_TOOLS,'notify_emergency'],
+  dream:['dream_read_dialogue'],
 };
 const platformTools = input => [...(input?.libraryTools??[]), ...(input?.assistantTools??[])];
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -49,7 +54,13 @@ export class ExistingDshBridge {
   }
   constructor(ctx, options, lease) {
     this.ctx=ctx; this.lease=lease; this.root=lease.root; this.store=new BridgeStore(this.root);
-    this.cwd=options.cwd; this.defineTool=options.defineTool; this.callback=options.callback; this.eventCallback=options.eventCallback;
+    this.cwd=options.cwd; this.defineTool=options.defineTool; this.createUserMessage=options.createUserMessage;
+    this.mountDailyWebTools=options.mountDailyWebTools;
+    this.callback=options.callback; this.eventCallback=options.eventCallback;
+    const dailyNativeTools=options.dailyNativeTools??['web_search'];
+    if(!Array.isArray(dailyNativeTools)||dailyNativeTools.some(name=>!['web_search','web_fetch'].includes(name)))
+      throw Error('INVALID_DAILY_NATIVE_TOOL_ALLOWLIST');
+    this.dailyNativeTools=[...new Set(dailyNativeTools)];
     this.provider='existing-dsh'; this.dshVersion=options.dshVersion ?? '0.2.2-rc.2';
     this.validationModel=options.validationModel;
     this.compactionPresentationApi=options.compactionPresentationApi??0;
@@ -59,7 +70,7 @@ export class ExistingDshBridge {
     // Merely loading this plugin never resumes/reads a pre-existing user Session.
     // Unknown in-flight effects are reconciled on explicit Core status queries.
     for (const r of this.store.all('input')) if(['preparing','accepted','running'].includes(r.status))
-      this.store.set('input',r.inputId,{...r,status:'unknown',error:'DSH plugin restarted; reconcile the owned durable Session before retrying'});
+      this.store.set('input',r.inputId,r.submissionStarted===false?{...r,status:'failed',error:'Stopped before submission'}:{...r,status:'unknown',error:'DSH plugin restarted; reconcile the owned durable Session before retrying'});
     this.offCompactionPrompt=ctx.on('compaction/prompt',({agent,purpose})=>{
       const id=this.store.get('remote-map',agent.id),config=id&&this.store.get('session',id);
       if(!config?.nativeCompaction)return undefined;
@@ -97,7 +108,7 @@ export class ExistingDshBridge {
   scopes(c) {
     const names=c.toolScopes ?? (c.kind==='daily' ? Object.keys(definitions) : []);
     if(!Array.isArray(names)||names.some(n=>!Object.hasOwn(definitions,n))) throw Error('INVALID_TOOL_SCOPES');
-    return [...new Set(names)].filter(n=>(c.libraryMode!=='deferred'||!isLibraryToolName(n)) &&
+    return [...new Set(names)].filter(n=>!PLATFORM_DIALOGUE_TOOLS.has(n) && (c.libraryMode!=='deferred'||!isLibraryToolName(n)) &&
       (n!=='task_artifact_write'||c.kind==='work') &&
       (!['service_restart','session_new','task_cancel'].includes(n)||c.kind==='daily') &&
       (!['idle','dream','maintenance'].includes(c.kind)||READ_NAMES.includes(n)));
@@ -107,10 +118,12 @@ export class ExistingDshBridge {
     if(!validId(config?.id)) throw Error('INVALID_SESSION_ID');
     validateLibraryMode(config.libraryMode);requireAvailableMaintenance(config);
     const agentPreset=presetOf(config); // Do not add a default field to old durable idempotence specifications.
-    config.kind ??= 'daily'; if(!['daily','work','idle','dream','maintenance'].includes(config.kind))throw Error('INVALID_SESSION_KIND'); config.promptSections=normalizePromptSections(config.promptSections??[]);
+    config.kind ??= 'daily'; if(!['daily','think','work','idle','dream','maintenance'].includes(config.kind))throw Error('INVALID_SESSION_KIND'); config.promptSections=normalizePromptSections(config.promptSections??[]);
     config.contextFragments=normalizeFragments(config.contextFragments??[]); this.scopes(config);
-    if(config.platformLibraryTools && (config.platformLibraryTools!==true || !['daily','idle','dream','work'].includes(config.kind) || config.toolScopes?.length!==0))
+    if(config.platformLibraryTools && (config.platformLibraryTools!==true || !['daily','think','idle','dream','work'].includes(config.kind) || config.toolScopes?.length!==0))
       throw Error('INVALID_PLATFORM_TOOL_SESSION');
+    if(config.preferredReasoningEffort!==undefined&&(!config.platformLibraryTools||
+      !['none','low','medium','high'].includes(config.preferredReasoningEffort)))throw Error('INVALID_PREFERRED_REASONING_EFFORT');
     if(config.promptPolicy!==undefined){
       config.promptPolicy=normalizePromptPolicy(config.promptPolicy);
       for(const producer of RUNTIME_PRESENTATION_PRODUCERS){
@@ -155,10 +168,22 @@ export class ExistingDshBridge {
     if(this.handles.get(id)?.agent===agent)return agent;
     const current=agent.model.current();
     let selected=current;
-    if(c.model){
+    if(c.model||c.preferredReasoningEffort){
       let provider=c.provider??c.modelOptions?.provider??current?.provider;
-      if(!provider){const catalogue=await this.ctx.sessionController.modelCatalog();provider=catalogue.default.provider;}
-      selected={provider,model:c.model,...(c.modelOptions?.reasoningEffort!==undefined?{reasoningEffort:c.modelOptions.reasoningEffort}:{})};
+      let model=c.model??current?.model;
+      if(!provider||!model){
+        const catalog=await this.ctx.sessionController.modelCatalog();
+        provider??=catalog.default.provider;model??=catalog.default.model;
+      }
+      let reasoningEffort=c.modelOptions?.reasoningEffort;
+      if(c.preferredReasoningEffort){
+        const info=await this.ctx.llm.resolveModelInfo(provider,model);
+        const supported=(info?.reasoning?.efforts??[]).map(item=>typeof item==='string'?item:item.id);
+        const candidates={none:['none','off'],low:['low','minimal','none','off'],
+          medium:['medium','high','low','off','none'],high:['high','max','xhigh','medium','low','off','none']};
+        reasoningEffort=candidates[c.preferredReasoningEffort].find(effort=>supported.includes(effort));
+      }
+      selected={provider,model,...(reasoningEffort!==undefined?{reasoningEffort}:{})};
       await this.ctx.llm.resolveCallConfig(selected);
       // The public selectModel Remote also saves the HOST default. Do not use it.
       agent.model.select(selected);
@@ -171,7 +196,18 @@ export class ExistingDshBridge {
     disposers.push(installCorePrompt(agent.ctx,agent,c,details=>
       this.store.set('prompt-assembly',id,{...(this.store.get('prompt-assembly',id)??{}),...details,observedAt:new Date().toISOString(),nativeContextsSuppressed:c.promptPolicy===undefined}),this.nativePromptRenderCapabilities));
     // Scope only this Agent: do not alter the human-facing DSH tool registry.
-    disposers.push(agent.ctx.tools.restrict({allow:[]}));
+    const tools=agent.ctx.tools;
+    const registered=tools.view?.(agent)?.restrictableNames;
+    if(!['work','think'].includes(c.kind)){
+      const requested=c.kind==='daily'&&c.platformLibraryTools?this.dailyNativeTools:[];
+      const allow=requested.filter(name=>registered?.has(name));
+      disposers.push(tools.restrict({allow}));
+      const missing=requested.filter(name=>!allow.includes(name));
+      if(missing.length&&this.mountDailyWebTools)disposers.push(this.mountDailyWebTools(agent.ctx,missing));
+    }else if(c.kind==='think'&&c.platformLibraryTools&&registered?.has('send_message')){
+      // Core's per-turn registration still provides send_message when the turn allows it.
+      disposers.push(tools.restrict({deny:['send_message']}));
+    }
     const handle={agent,disposers,platformToolNames:[],platformDisposers:[]};
     this.handles.set(id,handle);
     if(c.platformLibraryTools){
@@ -191,20 +227,29 @@ export class ExistingDshBridge {
   }
   registerTool(id,agent,c,name){
       const d=definitions[name];
-      return agent.ctx.tools.register(this.defineTool({name,...d,output:{schema:{type:'json'},render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}]},execute:async(args,exec)=>{
+      return agent.ctx.tools.register(this.defineTool({name,...d,output:{schema:{type:'json'},render:(_a,v)=>{
+        const page=v?.data;
+        const text=name==='task_result_read'&&v?.ok&&page
+          ? [page.text,page.nextOffset==null?'':`正文下一页 offset：${page.nextOffset}`,
+            page.artifactRefs?.join('\n'),page.nextArtifactOffset==null?'':`产物下一页 artifactOffset：${page.nextArtifactOffset}`]
+            .filter(Boolean).join('\n\n')
+          : JSON.stringify(v);
+        return [{type:'text',text}];
+      }},execute:async(args,exec)=>{
         const inputId=this.store.get('active-input',id);
         if(!inputId||this.store.get('task-control',id)?.stopRequested)throw Error('CORE_INPUT_NOT_ACTIVE_OR_STOPPED');
         const input=c.platformLibraryTools?this.store.get('input',inputId):undefined;
         if(input&&TERMINAL.has(input.status))throw Error('CORE_INPUT_NOT_ACTIVE_OR_STOPPED');
         const scopes=c.platformLibraryTools?platformTools(input?.input):this.scopes(this.store.get('session',id));
         if(!scopes?.includes(name))throw Error('CORE_TOOL_SCOPE_DENIED');
-        const requestId=`${id}:${exec.callId}`;
-        if(name==='send_message')this.store.set('send',requestId,{sessionId:id,inputId,status:'unknown'});
+        const isOutbound=PLATFORM_OUTBOUND_TOOLS.has(name);
+        const requestId=isOutbound?'send-'+hash([id,inputId,exec.callId]):id+':'+exec.callId;
+        if(isOutbound)this.store.set('send',requestId,{sessionId:id,inputId,status:'unknown'});
         this.store.set('work-tool',requestId,{sessionId:id,inputId,name,status:'running'});
         const origin=input?.input.assistantOrigin;
         const result=await this.callback({sessionId:id,sessionKind:c.kind,inputId,tool:name,args,requestId,...(origin?{origin}:{})},exec.signal);
-        if(name==='send_message'){
-          const status=result?.data?.state??result?.data?.status??result?.state??result?.status;
+        if(isOutbound){
+          const status=result?.state??result?.data?.state??result?.data?.status??result?.state??result?.status;
           this.store.set('send',requestId,{sessionId:id,inputId,status:result?.ok===false&&!['unknown','sending'].includes(status)?'failed':status??'unknown'});
         }
         this.store.set('work-tool',requestId,{sessionId:id,inputId,name,status:'completed'});
@@ -223,13 +268,14 @@ export class ExistingDshBridge {
     input=snapshot(input); normalizePromptSections(input.promptSections??[]); normalizeFragments(input.contextFragments??[]); presentation(input);
     return this.serial.run('deliver:'+id,async()=>{
       const old=this.store.get('input',input.inputId);
-      if(old){if(old.sessionId!==id||hash(old.input)!==hash(input))throw Error('INPUT_ID_CONFLICT');return this.input(id,input.inputId);}
+      if(old){if(old.sessionId!==id||(old.inputHash??hash(old.input))!==hash(input))throw Error('INPUT_ID_CONFLICT');return this.input(id,input.inputId);}
       const agent=await this.getAgent(id);
       const activeId=this.store.get('active-input',id),active=activeId&&this.store.get('input',activeId);
+      if(this.store.get('input-abort',input.inputId)===id)return {status:'stopped',beforeSubmission:true};
       if(active&&!TERMINAL.has(active.status))throw Error('SESSION_HAS_UNSETTLED_INPUT');
       const c=this.store.get('session',id);
       if(input.libraryTools!==undefined&&(!c.platformLibraryTools||!Array.isArray(input.libraryTools)||
-        input.libraryTools.some(name=>!PLATFORM_LIBRARY_TOOLS.includes(name)||(c.kind!=='daily'&&name==='library_record'))||input.libraryTools.length!==new Set(input.libraryTools).size))
+        input.libraryTools.some(name=>!PLATFORM_LIBRARY_TOOLS.includes(name)||(!['daily','think'].includes(c.kind)&&PLATFORM_LIBRARY_WRITE_TOOLS.includes(name)))||input.libraryTools.length!==new Set(input.libraryTools).size))
         throw Error('INVALID_PLATFORM_LIBRARY_TOOLS');
       if(input.assistantTools!==undefined&&(!c.platformLibraryTools||!Array.isArray(input.assistantTools)||
         input.assistantTools.some(name=>!PLATFORM_ASSISTANT_TOOLS[c.kind]?.includes(name))||input.assistantTools.length!==new Set(input.assistantTools).size))
@@ -240,22 +286,92 @@ export class ExistingDshBridge {
       const runSections=input.presentationText===undefined?sectionText(input.promptSections??c.promptSections,'run'):'';
       const runFragments=(input.contextFragments??c.contextFragments).filter(f=>f.placement==='run').map(f=>f.text).join('\n\n');
       const content=[start,runSections,runFragments,presentation(input)].filter(Boolean).join('\n\n');
-      this.store.set('input',input.inputId,{sessionId:id,inputId:input.inputId,input,status:'preparing',cursor:agent.session.seq,output:''});
+      // Keep the digest for duplicate admission without retaining another copy of image bytes.
+      const {images,...metadata}=input;
+      this.store.set('input',input.inputId,{sessionId:id,inputId:input.inputId,input:metadata,inputHash:hash(input),submissionStarted:false,status:'preparing',cursor:agent.session.seq,output:''});
       this.store.set('active-input',id,input.inputId);
+      let submitting=false;
       try{
         if(c.platformLibraryTools)this.bindPlatformTools(id,platformTools(input));
-        await this.ctx.sessionController.prompt({sessionId:c.remoteId,requestId:input.inputId,mode:'queue',content:[{type:'text',text:content}]},signal());
+        const {blocks,attachmentWarning}=await this.inputBlocks(content,images);
+        if(attachmentWarning)
+          this.store.set('input',input.inputId,{...this.store.get('input',input.inputId),attachmentWarning});
+        if(this.store.get('input-abort',input.inputId)===id){
+          await this.settle(id,input.inputId,{kind:'aborted'});
+          return {...(await this.input(id,input.inputId)),beforeSubmission:true};
+        }
+        this.store.set('input',input.inputId,{...this.store.get('input',input.inputId),submissionStarted:true});
+        submitting=true;
+        await this.ctx.sessionController.prompt({sessionId:c.remoteId,requestId:input.inputId,mode:'queue',content:blocks},signal());
         await this.ctx.sessions.flush(agent.session);
         this.store.set('session-started',id,true);
         const r=this.store.get('input',input.inputId);
         if(r.status==='preparing')this.store.set('input',input.inputId,{...r,status:'accepted'});
-        return {inputId:input.inputId,status:this.store.get('input',input.inputId).status};
+        return this.input(id,input.inputId);
       }catch(e){
         const r=this.store.get('input',input.inputId);
-        this.store.set('input',input.inputId,{...r,status:'unknown',error:'Prompt admission failed or outcome is uncertain; query durable status before retrying'});
+        if(!TERMINAL.has(r.status))this.store.set('input',input.inputId,{...r,status:submitting?'unknown':'failed',
+           error:submitting?'Prompt admission failed or outcome is uncertain; query durable status before retrying':'Rejected before prompt submission'});
         throw e;
       }
     });
+  }
+  async inputBlocks(content,images){
+    const blocks=[{type:'text',text:content}];
+    if(!images?.length)return {blocks};
+    try{
+      if(!Array.isArray(images)||images.length>4)throw Error('IMAGE_COUNT');
+      const refs=await this.ctx.attachments.saveImages(images.map(img=>{
+        const data=Buffer.from(img.data,'base64');
+        if(!data.length||data.length>10*1024*1024)throw Error('IMAGE_SIZE');
+        return {data,mediaType:img.mimeType,...(img.name?{name:img.name}:{})};
+      }));
+      if(refs.length!==images.length)throw Error('IMAGE_COUNT');
+      for(const ref of refs)blocks.push({type:'image',attachment:ref});
+      return {blocks};
+    }catch{
+      const attachmentWarning='本轮图片未能载入。请告知主人，并继续处理可读文字，不要推测图片内容。';
+      blocks[0].text+='\n\n'+attachmentWarning;
+      return {blocks,attachmentWarning};
+    }
+  }
+  async steer(id,input){
+    if(!validId(input?.inputId)||!validId(input?.parentInputId)||typeof input.text!=='string')
+      throw Error('INVALID_STEERING_INPUT');
+    return this.serial.run('deliver:'+id,async()=>{
+      const c=this.store.get('session',id);
+      if(!c?.platformLibraryTools||c.kind!=='daily')throw Error('DAILY_SESSION_REQUIRED');
+      const {inputId,parentInputId,assistantOrigin,images}=input;
+      const digest=hash(input), old=this.store.get('owner-steer',inputId);
+      if(old){
+        if(old.sessionId!==id||old.digest!==digest)throw Error('INPUT_ID_CONFLICT');
+        return this.steerStatus(id,inputId);
+      }
+      const agent=this.handles.get(id)?.agent;
+      const active=()=>{
+        const record=this.store.get('input',parentInputId);
+        return !this.closing&&this.store.get('active-input',id)===parentInputId&&
+          record?.status==='running'&&!record.ending&&agent?.status==='running';
+      };
+      if(!active())return {status:'deferred'};
+      const origin=this.store.get('input',parentInputId).input.assistantOrigin;
+      if(!origin||origin.channel!==assistantOrigin?.channel||origin.peer!==assistantOrigin?.peer)
+        throw Error('STEERING_ORIGIN_MISMATCH');
+      const {blocks,attachmentWarning}=await this.inputBlocks(presentation(input),images);
+      // Keep the running turn and its tool authorization. The last check and the
+      // native enqueue run synchronously so a late input cannot start a new turn.
+      if(!active())return {status:'deferred'};
+      agent.steer(this.createUserMessage({source:{kind:'xixi-owner-steer',steerId:inputId,parentInputId},content:blocks}));
+      await this.ctx.sessions.flush(agent.session);
+      this.store.set('owner-steer',inputId,{sessionId:id,digest,attachmentWarning});
+      return this.steerStatus(id,inputId);
+    });
+  }
+  steerStatus(id,inputId){
+    const record=this.store.get('owner-steer',inputId);
+    return record?.sessionId===id
+      ? {status:'accepted',...(record.attachmentWarning?{attachmentWarning:record.attachmentWarning}:{})}
+      : {status:'unknown'};
   }
   onEvent(session,event){
     const id=this.store.get('remote-map',session.id);if(!id||this.closing)return;
@@ -268,12 +384,22 @@ export class ExistingDshBridge {
     }
     if(event.type==='request/context')this.store.set('request-context',id,event.data);
     if(event.type==='compaction/end')this.store.set('native-compaction',id,true);
-    if(['request/context','request/usage','step/end','compaction/end'].includes(event.type))void this.publishUsage(id,event.type==='compaction/end').catch(()=>{});
+    if(['request/context','request/usage','step/end','compaction/end'].includes(event.type))void this.publishUsage(id,event.type==='compaction/end').catch(()=>this.store.set('usage-error',id,{at:Date.now(),error:'Usage update failed'}));
     const inputId=this.store.get('active-input',id),r=inputId&&this.store.get('input',inputId);
     if(!r||TERMINAL.has(r.status))return;
     if(event.type==='user/message'&&event.data?.source?.rpcId===inputId)this.store.set('input',inputId,{...r,status:'running'});
     if(event.type==='assistant/message')this.store.set('input',inputId,{...r,output:textOf(event)});
     if(event.type==='turn/end'){
+      this.store.set('input',inputId,{...r,ending:true});
+      const agent=this.handles.get(id)?.agent;
+      const pending=agent?.inbox.nextStep;
+      // A failed step can leave steering in the native inbox. Core records those
+      // inputs as interrupted rather than letting them spill into a later turn.
+      for(let index=(pending?.length??0)-1;index>=0;index--){
+        const source=pending[index].source;
+        if(source?.kind==='xixi-owner-steer'&&source.parentInputId===inputId)
+          agent.inbox.splice('next-step',index,1,[]);
+      }
       void this.serial.run('settle:'+id,async()=>{
         await this.ctx.sessions.flush(session);await this.settle(id,inputId,event.data.reason);
       }).catch(()=>{});
@@ -313,7 +439,10 @@ export class ExistingDshBridge {
     // Absence is not permission to replay after an ambiguous admission.
   }
   async input(id,inputId){
-    const r=this.store.get('input',inputId);if(!r||r.sessionId!==id)return {status:'not_found'};
+    const r=this.store.get('input',inputId);
+    if(this.store.get('input-abort',inputId)===id&&(!r||r.submissionStarted===false))
+      return {status:'stopped',beforeSubmission:true};
+    if(!r||r.sessionId!==id)return {status:'not_found'};
     if(r.status==='unknown')await this.reconcile(id,inputId).catch(()=>{});
     const latest=this.store.get('input',inputId);const {input,output,...status}=latest;return status;
   }
@@ -356,11 +485,24 @@ export class ExistingDshBridge {
       await this.ctx.sessions.flush(agent.session);
       return this.state(id);
     }
+    const owned=this.store.get('session',id);
+    let interruptedAgent;
+    if(!keepInbox&&validId(inputId)&&owned?.platformLibraryTools&&owned.kind==='daily'){
+      const input=this.store.get('input',inputId);
+      if(!input||(input.sessionId===id&&input.submissionStarted===false&&!TERMINAL.has(input.status)))
+        this.store.set('input-abort',inputId,id);
+      else if(input.status==='running'&&this.store.get('active-input',id)===inputId){
+        // The turn may already be running while delivery is still flushing its admission.
+        interruptedAgent=this.handles.get(id)?.agent;
+        interruptedAgent?.cancel({kind:'user'},{keepInbox:false});
+      }
+    }
     return this.serial.run('deliver:'+id,async()=>{
       const active=this.store.get('active-input',id),record=active&&this.store.get('input',active);
+      if(this.store.get('input-abort',inputId)===id)return {...(await this.state(id)),beforeSubmission:true};
       if(active!==inputId||!record||TERMINAL.has(record.status))return this.state(id);
       const agent=await this.getAgent(id);
-      agent.cancel({kind:'user'},{keepInbox});
+      if(agent!==interruptedAgent)agent.cancel({kind:'user'},{keepInbox});
       await agent.whenIdle();
       await this.ctx.sessions.flush(agent.session);
       // Finish the matching abort's durable event before admitting a new input.
@@ -374,6 +516,36 @@ export class ExistingDshBridge {
         await this.settle(id,inputId,{kind:'aborted'});
       return state;
     });
+  }
+  async remindWork(id,{inputId,noticeId,text}){
+    if(!validId(inputId)||!validId(noticeId)||typeof text!=='string'||!text.trim()||text.length>500)
+      throw Error('INVALID_WORK_NOTICE');
+    return this.serial.run('deliver:'+id,async()=>{
+      const c=this.store.get('session',id);
+      if(!c?.platformLibraryTools||c.kind!=='work')throw Error('WORK_SESSION_REQUIRED');
+      const input=this.store.get('input',inputId);
+      if(input&&TERMINAL.has(input.status))return {status:'finished'};
+      if(this.store.get('active-input',id)!==inputId||!input)throw Error('WORK_INPUT_NOT_READY');
+      const agent=await this.getAgent(id);
+      if(this.store.get('work-notice',noticeId)===id)return {status:'accepted'};
+      if(agent.status!=='running')throw Error('WORK_INPUT_NOT_RUNNING');
+      const seen=agent.session.snapshotEvents().some(event=>
+        (event.data?.message??event.data)?.source?.noticeId===noticeId||
+        (event.type==='agent/inbox/spliced'&&event.data?.inserted?.some(message=>message.source?.noticeId===noticeId)));
+      if(!seen)agent.inject(this.createUserMessage({source:{kind:'xixi-work-notice',noticeId},
+        content:[{type:'text',text:'【Core 工作超期提醒】'+text}]}));
+      await this.ctx.sessions.flush(agent.session);
+      this.store.set('work-notice',noticeId,id);
+      return {status:'accepted'};
+    });
+  }
+  async dialogue(id){
+    const c=this.store.get('session',id);
+    if(!c?.platformLibraryTools||!['daily','think','work'].includes(c.kind))throw Error('CORE_DIALOGUE_SESSION_REQUIRED');
+    const response=await this.ctx.sessionController.events({address:{kind:'session',sessionId:c.remoteId},maxMessages:40},signal());
+    const items=response.records.map(record=>record.event).filter(event=>['user/message','assistant/message'].includes(event.type))
+      .slice(-12).map(event=>({role:event.type==='user/message'?'input':'assistant',text:textOf(event).slice(0,1500)}));
+    return {sessionId:id,kind:c.kind,items};
   }
   async quarantine(id,inputId,{stop=false}={}){
     if(stop)await this.cancel(id,{keepInbox:false});const r=await this.input(id,inputId),s=await this.state(id);
@@ -390,13 +562,13 @@ export class ExistingDshBridge {
     const text=configuredSystemText(c),agent=this.ctx.agents.get(c.remoteId);
     const nativeTools=agent?.session.requestHeader?.()?.tools?.map(t=>t.name)??[];
     return {sessionId:id,remoteSessionId:c.remoteId,promptSections:c.promptSections,fragments:c.contextFragments,
-      policy:c.promptPolicy===undefined?'Legacy complete Core prompt; existing session policy retained':'Version 1: standard native sections with explicit overrides, or minimal single complete persona; tools and runtime facts remain host-owned',
+      policy:c.promptPolicy===undefined?'Legacy r10 complete Core prompt; existing session policy retained':'Version 1: standard native sections with explicit overrides, or minimal single complete persona; tools and runtime facts remain host-owned',
       promptEvidence:{configuredSystemSha256:createHash('sha256').update(text).digest('hex'),configuredSystemChars:text.length,
         effectiveSystemSha256:this.store.get('prompt-assembly',id)?.effectiveSystemSha256??createHash('sha256').update(text).digest('hex'),
         configuredAgentPreset:presetOf(c),nativeAgentPreset:agent&&this.ctx.agentPresets?.composedPreset(agent.ctx)||null,
         nativeSessionAgentPreset:agent?.session.header?.agentPreset??null,
         frozenPromptVersions:Object.fromEntries((c.promptSections??[]).map(section=>[section.id,section.version])),
-        toolAuthorization:{source:'Core session toolScopes',inheritedNativeTools:false},
+        toolAuthorization:{source:'Core session and active input',inheritedNativeTools:c.kind==='work',platformTools:platformTools(this.store.get('input',this.store.get('active-input',id)??'')?.input)},
         observedSystem:this.store.get('prompt-system-observed',id)??null,assembly:this.store.get('prompt-assembly',id)??null,
         nativeRequestToolNames:nativeTools,configuredNativeCompactionVersions:c.nativeCompaction?.versions??null,observedCompaction:this.store.get('compaction-prompt-observed',id)??null,nativeAuxiliary:this.store.get('native-aux-prompt-observed',id)??null}};
   }
@@ -431,7 +603,7 @@ export class ExistingDshBridge {
       syntheticTurnObserved:verification.onlineVerified,credentialSource:'synthetic-fixture',meaning:'isolated DSH against a loopback synthetic model only'};
     return connection;
   }
-  async health(){const modelConnection=await this.modelConnectionHealth();return {ok:!this.closing,name:'XixiBridge',connectionMode:'existing-dsh',endpoint:'loopback',dshVersion:this.dshVersion,defaultModel:modelConnection.defaultModel,architecture:{runtimeOwner:'existing-dsh',bridgeHostedBy:'dsh',coreHoldsModelCredentials:false,promptPolicy:'versioned-legacy-or-native-per-mode',nativePromptRenderApi:this.nativePromptRenderCapabilities,toolAuthorization:'Core scopes; inherited native tools masked',compactionPresentationApi:this.compactionPresentationApi},onlineVerified:modelConnection.onlineVerified,modelConnection,capabilities:['create','resume','followup','cancel-keepInbox','current-pressure','native-compaction','Core-owned-tools','tasks','prompt-policy-capabilities']};}
+  async health(){const modelConnection=await this.modelConnectionHealth();return {ok:!this.closing,name:'XixiBridge',connectionMode:'existing-dsh',endpoint:'loopback',dshVersion:this.dshVersion,defaultModel:modelConnection.defaultModel,architecture:{runtimeOwner:'existing-dsh',bridgeHostedBy:'dsh',coreHoldsModelCredentials:false,promptPolicy:'versioned-legacy-or-native-per-mode',nativePromptRenderApi:this.nativePromptRenderCapabilities,toolAuthorization:'work inherits host tools; other sessions mask inherited tools',compactionPresentationApi:this.compactionPresentationApi},onlineVerified:modelConnection.onlineVerified,modelConnection,capabilities:['create','resume','followup','cancel-keepInbox','current-pressure','native-compaction','Core-owned-tools','tasks','prompt-policy-capabilities']};}
   maintenance(r){return this.operations.maintenance(r);}
   task(r){return this.operations.task(r);}
   taskStatus(id){return this.operations.taskStatus(id);}

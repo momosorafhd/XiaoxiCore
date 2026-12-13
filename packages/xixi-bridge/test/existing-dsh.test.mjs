@@ -8,6 +8,8 @@ import {definitions} from '../src/tool-definitions.mjs';
 import {createBridgeServer} from '../src/server.mjs';
 import {inject as hostInject,loadNativePromptRenderCapabilities} from '../src/existing-dsh-plugin.mjs';
 import {readFileSync} from 'node:fs';
+// Synthetic host for protocol tests. Real hosts supply this factory.
+const createUserMessage = message => ({role:'user', ...message});
 
 function fakeHost(){
   const agents=new Map(),listeners=new Set(),createdListeners=new Set(),history=new Map(),otherListeners=new Map();
@@ -24,10 +26,14 @@ function fakeHost(){
     sessionController:{
       async create(request){const {sessionId}=request;calls.createdRequests.push({...request});calls.create++;history.set(sessionId,[]);let current={provider:'native-provider',model:'native-default'};
         const tools=new Map();calls.toolsByAgent.set(sessionId,tools);
-        const agent={id:sessionId,session:{id:sessionId,seq:0,header:{agentPreset:request.agentPreset??'minimal'}},options:{},status:'idle',inbox:{nextTurn:[],nextStep:[]},
+        const agent={id:sessionId,session:{id:sessionId,seq:0,header:{agentPreset:request.agentPreset??'minimal'},
+          snapshotEvents:()=>history.get(sessionId).map(row=>row.event)},options:{},status:'idle',inbox:{nextTurn:[],nextStep:[]},
           model:{current:()=>current,select:v=>{current=v;}},
-          ctx:{_preset:request.agentPreset??'minimal',on(){return ()=>{};},systemPrompt:{section(v){agent.system=v;return ()=>{};},suppressRuntimeContext(){agent.runtimeContextSuppressed=true;return ()=>{};}},tools:{restrict(v){agent.restriction=v;return ()=>{};},register(v){tools.set(v.name,v);return ()=>tools.delete(v.name);}}},
-          cancel(_cause,options){agent.cancelOptions=options;agent.status='idle';emit(agent,'turn/end',{turn:1,reason:{kind:'aborted'}});},async whenIdle(){}
+          ctx:{_preset:request.agentPreset??'minimal',on(){return ()=>{};},systemPrompt:{section(v){agent.system=v;return ()=>{};},suppressRuntimeContext(){agent.runtimeContextSuppressed=true;return ()=>{};}},tools:{view(){return {restrictableNames:new Set(request.agentPreset==='minimal'?['bash','send_message']:['bash','web_search','send_message'])};},restrict(v){agent.restriction=v;return ()=>{};},register(v){tools.set(v.name,v);return ()=>tools.delete(v.name);}}},
+          cancel(_cause,options){agent.cancelOptions=options;agent.status='idle';emit(agent,'turn/end',{turn:1,reason:{kind:'aborted'}});},
+          inject(message){agent.inbox.nextStep.push(message);emit(agent,'agent/inbox/spliced',{target:'next-step',inserted:[message]});},
+          steer(message){agent.inject(message);},
+          async whenIdle(){}
         };agents.set(sessionId,agent);for(const f of createdListeners)await f({agent});return {sessionId};},
       async resolveAgent(id){calls.resume.push(id);const agent=agents.get(id);return agent?{agent}:{error:Error('NOT_FOUND')};},
       async prompt(r){calls.prompt++;if(calls.failAdmission)throw Error('transport lost');const a=agents.get(r.sessionId);a.status='running';
@@ -43,11 +49,102 @@ function fakeHost(){
 }
 async function fixture(t,options={}){
   const root=await mkdtemp(join(tmpdir(),'xixi-existing-'));const host=fakeHost();
-  const b=await ExistingDshBridge.open(host.ctx,{root,defineTool:v=>v,acquireLease:async root=>({root,release:async()=>{}}),callback:async body=>{host.calls.callbacks.push(body);return {ok:true,data:{status:'accepted'}};},...options});
+  const b=await ExistingDshBridge.open(host.ctx,{root,defineTool:v=>v,createUserMessage,acquireLease:async root=>({root,release:async()=>{}}),callback:async body=>{host.calls.callbacks.push(body);return {ok:true,data:{status:'accepted'}};},...options});
   t.after(async()=>{if(!b.closing)await b.close();await rm(root,{recursive:true,force:true});});return {b,root,...host};
 }
 const config=(id='daily')=>({id,kind:'daily',model:'chosen-model',libraryMode:'external',toolScopes:['send_message','task_create','library_search'],promptSections:[{id:'role',placement:'system',version:1,text:'role literal {{x}}'},{id:'start',placement:'start',version:1,text:'initial summary'}]});
 const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
+
+test('three platform kinds resolve catalog effort and scope dialogue and wakeup tools',async t=>{
+  const {b,ctx,agents,calls}=await fixture(t,{dailyNativeTools:['web_search']});
+  ctx.llm.resolveModelInfo=async()=>({reasoning:{efforts:[{id:'off'},{id:'low'},{id:'high'},{id:'max'}]}});
+  const platformLibraryTools=true,toolScopes=[];
+  const daily=await b.session({id:'live-daily',kind:'daily',preferredReasoningEffort:'low',platformLibraryTools,toolScopes});
+  const think=await b.session({id:'live-think',kind:'think',preferredReasoningEffort:'high',platformLibraryTools,toolScopes});
+  const work=await b.session({id:'live-work',kind:'work',preferredReasoningEffort:'medium',platformLibraryTools,toolScopes});
+  assert.deepEqual(agents.get(daily.remoteSessionId).restriction,{allow:['web_search']});
+  const minimal=await b.session({id:'live-minimal',kind:'daily',agentPreset:'minimal',platformLibraryTools,toolScopes});
+  assert.deepEqual(agents.get(minimal.remoteSessionId).restriction,{allow:[]});
+  assert.deepEqual(agents.get(think.remoteSessionId).restriction,{deny:['send_message']});
+  assert.equal(agents.get(work.remoteSessionId).model.current().reasoningEffort,'high');
+  assert.equal(agents.get(daily.remoteSessionId).model.current().reasoningEffort,'low');
+  const origin={channel:'fixture',peer:'owner'};
+  await b.deliver(think.id,{inputId:'think-input',text:'question',assistantTools:['message_daily','send_message','task_cancel','task_create','wakeup_schedule'],assistantOrigin:origin});
+  assert.ok(calls.toolsByAgent.get(think.remoteSessionId).has('task_cancel'));
+  assert.ok(calls.toolsByAgent.get(think.remoteSessionId).has('send_message'));
+  assert.ok(calls.toolsByAgent.get(think.remoteSessionId).has('wakeup_schedule'));
+  assert.equal((await b.dialogue(think.id)).items[0].text,'question');
+  await assert.rejects(b.deliver(daily.id,{inputId:'daily-input',text:'new',assistantTools:['task_cancel']}),
+    /INVALID_PLATFORM_ASSISTANT_TOOLS/);
+  await assert.rejects(b.deliver(work.id,{inputId:'invalid-wakeup',text:'new',assistantTools:['wakeup_schedule']}),
+    /INVALID_PLATFORM_ASSISTANT_TOOLS/);
+});
+
+test('owner steering joins the running daily input without cancellation or another prompt',async t=>{
+  const {b,ctx,agents,calls,finish,emit}=await fixture(t);
+  const daily=await b.session({id:'steer-daily',kind:'daily',platformLibraryTools:true,toolScopes:[]});
+  const agent=agents.get(daily.remoteSessionId);
+  const assistantOrigin={channel:'fixture',peer:'owner'};
+  const input={inputId:'supplement',parentInputId:'daily-input',text:'follow this detail',assistantOrigin};
+  assert.equal((await b.steer(daily.id,input)).status,'deferred');
+  await b.deliver(daily.id,{inputId:'daily-input',text:'original',assistantTools:['send_message'],assistantOrigin});
+  const imageStarted=Promise.withResolvers(),imageSaved=Promise.withResolvers();
+  ctx.attachments={saveImages(){imageStarted.resolve();return imageSaved.promise;}};
+  const steering=b.steer(daily.id,{...input,images:[{data:'YWJj',mimeType:'image/png'}]});
+  await imageStarted.promise;
+  assert.equal(agent.status,'running');
+  imageSaved.resolve([{id:'steer-image'}]);
+  assert.equal((await steering).status,'accepted');
+  assert.equal(b.steerStatus(daily.id,input.inputId).status,'accepted');
+  assert.equal((await b.steer(daily.id,{...input,images:[{data:'YWJj',mimeType:'image/png'}]})).status,'accepted');
+  assert.equal(agent.inbox.nextStep.length,1);
+  const admitted=agent.inbox.nextStep.shift();
+  assert.equal(admitted.content[0].text,input.text);
+  assert.equal(admitted.content[1].attachment.id,'steer-image');
+  emit(agent,'user/message',admitted);
+  await assert.rejects(b.steer(daily.id,{...input,inputId:'other-owner',assistantOrigin:{...assistantOrigin,peer:'other'}}),
+    /STEERING_ORIGIN_MISMATCH/);
+  assert.equal(calls.prompt,1);
+  assert.equal(agent.cancelOptions,undefined);
+  const lateImageStarted=Promise.withResolvers(),lateImageSaved=Promise.withResolvers();
+  ctx.attachments={saveImages(){lateImageStarted.resolve();return lateImageSaved.promise;}};
+  const late=b.steer(daily.id,{...input,inputId:'late-image',images:[{data:'YWJj',mimeType:'image/png'}]});
+  await lateImageStarted.promise;
+  finish(daily.remoteSessionId);
+  lateImageSaved.resolve([{id:'too-late'}]);
+  assert.equal((await late).status,'deferred');
+  assert.equal((await b.waitInput(daily.id,'daily-input')).status,'completed');
+  assert.equal((await b.steer(daily.id,{...input,inputId:'too-late'})).status,'deferred');
+});
+
+test('daily abort fences a not-yet-admitted input and an overdue work notice does not start a turn',async t=>{
+  const {b,ctx,agents,calls,finish}=await fixture(t);
+  const daily=await b.session({id:'early-daily',kind:'daily',platformLibraryTools:true,toolScopes:[]});
+  const work=await b.session({id:'notice-work',kind:'work',platformLibraryTools:true,toolScopes:[]});
+  await b.cancel(daily.id,{inputId:'old-daily',keepInbox:false});
+  assert.equal((await b.deliver(daily.id,{inputId:'old-daily',text:'old'})).status,'stopped');
+  assert.equal(calls.prompt,0);
+  const imageStarted=Promise.withResolvers(),imageSaved=Promise.withResolvers();
+  ctx.attachments={saveImages(){imageStarted.resolve();return imageSaved.promise;}};
+  const preparing=b.deliver(daily.id,{inputId:'with-image',text:'old image',images:[{data:'YWJj',mimeType:'image/png'}]});
+  await imageStarted.promise;
+  const abort=b.cancel(daily.id,{inputId:'with-image',keepInbox:false});
+  imageSaved.resolve([{id:'fixture-image'}]);
+  assert.equal((await preparing).status,'stopped');
+  assert.equal((await abort).beforeSubmission,true);
+  assert.equal(calls.prompt,0);
+  await b.deliver(work.id,{inputId:'work-input',text:'work'});
+  await b.deliver(daily.id,{inputId:'new-daily',text:'new'});
+  const notice={inputId:'work-input',noticeId:'first-overdue',text:'检查当前进度'};
+  assert.equal((await b.remindWork(work.id,notice)).status,'accepted');
+  assert.equal((await b.remindWork(work.id,notice)).status,'accepted');
+  assert.equal(agents.get(work.remoteSessionId).inbox.nextStep.length,1);
+  assert.match(agents.get(work.remoteSessionId).inbox.nextStep[0].content[0].text,/Core 工作超期提醒/);
+  assert.equal(calls.prompt,2);
+  finish(work.remoteSessionId);
+  await b.waitInput(work.id,'work-input');
+  assert.equal((await b.remindWork(work.id,{...notice,noticeId:'late'})).status,'finished');
+});
 
 test('loading plugin does not enumerate or resume any existing DSH session',async t=>{const f=await fixture(t);assert.equal(f.calls.create,0);assert.deepEqual(f.calls.resume,[]);assert.equal((await f.b.health()).connectionMode,'existing-dsh');assert.equal((await f.b.health()).onlineVerified,false);});
 test('creates dedicated stable host session and changes only its local model',async t=>{const f=await fixture(t);const a=await f.b.session(config());await f.b.session(config());assert.equal(f.calls.create,1);assert.equal(f.calls.selectGlobal,0);assert.match(a.remoteSessionId,/^xixi-/);const agent=f.agents.get(a.remoteSessionId);assert.equal(agent.model.current().model,'chosen-model');assert.deepEqual(agent.restriction,{allow:[]});assert.equal(agent.system.complete,true);assert.match(agent.system.text,/role literal/);assert.deepEqual([...f.calls.toolsByAgent.get(agent.id).keys()],['send_message','task_create','library_search']);});
@@ -64,28 +161,75 @@ test('accepted is separate from turn completion and repeated input is not replay
 test('changed content on the same request id fails before another model turn',async t=>{const f=await fixture(t);await f.b.session(config());await f.b.deliver('daily',{inputId:'m',text:'one'});await assert.rejects(f.b.deliver('daily',{inputId:'m',text:'two'}),/CONFLICT/);assert.equal(f.calls.prompt,1);});
 test('uncertain admission is durable unknown and never automatically replayed',async t=>{const f=await fixture(t);await f.b.session(config());f.calls.failAdmission=true;await assert.rejects(f.b.deliver('daily',{inputId:'m',text:'one'}));assert.equal((await f.b.input('daily','m')).status,'unknown');await f.b.deliver('daily',{inputId:'m',text:'one'});assert.equal(f.calls.prompt,1);});
 test('Core tool callbacks keep Core ids and task_create does not create an internal subagent',async t=>{const f=await fixture(t);const s=await f.b.session(config());await f.b.deliver('daily',{inputId:'m',text:'do work'});const tool=f.calls.toolsByAgent.get(s.remoteSessionId).get('task_create');await tool.execute({title:'t',objective:'o'},{callId:'c1',signal:AbortSignal.timeout(1000)});assert.equal(f.calls.create,1);assert.equal(f.calls.callbacks[0].sessionId,'daily');assert.equal(f.calls.callbacks[0].inputId,'m');assert.equal(f.calls.callbacks[0].tool,'task_create');});
-test('Platform task tools preserve the daily origin and separate work-side artifact writes',async t=>{
+test('Platform task tools restrict task_create to think and separate work-side artifact writes',async t=>{
   const f=await fixture(t);
   const daily=await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+  const think=await f.b.session({...config('think'),kind:'think',platformLibraryTools:true,toolScopes:[]});
   const work=await f.b.session({...config('work'),kind:'work',platformLibraryTools:true,toolScopes:[]});
   const origin={channel:'fixture',peer:'synthetic-owner'};
-  await assert.rejects(f.b.deliver('daily',{inputId:'invalid',text:'owner',assistantTools:['task_create']}),/INVALID_PLATFORM_ASSISTANT_ORIGIN/);
+  await assert.rejects(f.b.deliver('daily',{inputId:'invalid',text:'owner',assistantTools:['task_create'],assistantOrigin:origin}),/INVALID_PLATFORM_ASSISTANT_TOOLS/);
+  await assert.rejects(f.b.deliver('daily',{inputId:'invalid-read',text:'owner',assistantTools:['task_result_read']}),/INVALID_PLATFORM_ASSISTANT_TOOLS/);
+  await assert.rejects(f.b.deliver('think',{inputId:'invalid',text:'think',assistantTools:['task_create']}),/INVALID_PLATFORM_ASSISTANT_ORIGIN/);
   await assert.rejects(f.b.deliver('work',{inputId:'invalid',text:'work',assistantTools:['task_create'],assistantOrigin:origin}),/INVALID_PLATFORM_ASSISTANT_TOOLS/);
-  await f.b.deliver('daily',{inputId:'owner-turn',text:'owner',assistantTools:['task_create','task_result_read'],assistantOrigin:origin});
-  const dailyTools=f.calls.toolsByAgent.get(daily.remoteSessionId);
+  await f.b.deliver('think',{inputId:'think-turn',text:'think',assistantTools:['task_create','task_result_read'],assistantOrigin:origin});
+  const thinkTools=f.calls.toolsByAgent.get(think.remoteSessionId);
   const exec={callId:'synthetic-tool',signal:AbortSignal.timeout(1000)};
-  await dailyTools.get('task_create').execute({objective:'isolated work'},exec);
-  assert.deepEqual(f.calls.callbacks[0],{sessionId:'daily',sessionKind:'daily',inputId:'owner-turn',tool:'task_create',
-    args:{objective:'isolated work'},requestId:'daily:synthetic-tool',origin});
+  await thinkTools.get('task_create').execute({objective:'isolated work'},exec);
+  assert.deepEqual(f.calls.callbacks[0],{sessionId:'think',sessionKind:'think',inputId:'think-turn',tool:'task_create',
+    args:{objective:'isolated work'},requestId:'think:synthetic-tool',origin});
   await f.b.deliver('work',{inputId:'work-turn',text:'work',assistantTools:['task_artifact_write'],libraryTools:['library_search']});
   const workTools=f.calls.toolsByAgent.get(work.remoteSessionId);
   assert.deepEqual([...workTools.keys()],['library_search','task_artifact_write']);
   await workTools.get('task_artifact_write').execute({name:'artifact',text:'payload'},exec);
   assert.equal(f.calls.callbacks[1].sessionKind,'work');
   assert.equal(f.calls.callbacks[1].origin,undefined);
-  f.finish(daily.remoteSessionId);await tick();
-  await f.b.deliver('daily',{inputId:'system-event',text:'result',assistantTools:['task_result_read']});
-  assert.deepEqual([...dailyTools.keys()],['task_result_read']);
+  f.finish(think.remoteSessionId);await tick();
+  await f.b.deliver('think',{inputId:'system-event',text:'result',assistantTools:['task_result_read']});
+  assert.deepEqual([...thinkTools.keys()],['task_result_read']);
+  assert.ok(daily.id);
+});
+test('Core emergency callback is available during daily and work turns',async t=>{
+  const f=await fixture(t);
+  for(const kind of ['daily','work']){
+    const s=await f.b.session({...config(kind),kind,platformLibraryTools:true,toolScopes:[]});
+    await f.b.deliver(s.id,{inputId:kind+'-alert',text:'fixture',assistantTools:['notify_emergency']});
+    const tool=f.calls.toolsByAgent.get(s.remoteSessionId).get('notify_emergency');
+    await tool.execute({text:'issue'},{callId:'alert',signal:AbortSignal.timeout(1000)});
+    assert.equal(f.calls.callbacks.at(-1).tool,'notify_emergency');
+    assert.equal(f.calls.callbacks.at(-1).sessionKind,kind);
+    assert.equal(f.calls.callbacks.at(-1).inputId,kind+'-alert');
+  }
+  const dream=await f.b.session({...config('dream'),kind:'dream',platformLibraryTools:true,toolScopes:[]});
+  await assert.rejects(f.b.deliver(dream.id,{inputId:'bad-alert',text:'fixture',assistantTools:['notify_emergency']}),/INVALID_PLATFORM_ASSISTANT_TOOLS/);
+});
+test('dream dialogue tool is isolated to dream sessions',async t=>{
+  const f=await fixture(t);
+  const daily=await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+  const dream=await f.b.session({...config('dream'),kind:'dream',platformLibraryTools:true,toolScopes:[]});
+  await assert.rejects(f.b.deliver(daily.id,{inputId:'daily-invalid',text:'fixture',assistantTools:['dream_read_dialogue']}),/INVALID_PLATFORM_ASSISTANT_TOOLS/);
+  await assert.rejects(f.b.deliver(dream.id,{inputId:'dream-invalid',text:'fixture',assistantTools:['send_message']}),/INVALID_PLATFORM_ASSISTANT_TOOLS/);
+  await f.b.deliver(dream.id,{inputId:'dream-turn',text:'fixture',assistantTools:['dream_read_dialogue']});
+  const tools=f.calls.toolsByAgent.get(dream.remoteSessionId);
+  assert.deepEqual([...tools.keys()],['dream_read_dialogue']);
+  await tools.get('dream_read_dialogue').execute({offset:0},{callId:'page',signal:AbortSignal.timeout(1000)});
+  assert.equal(f.calls.callbacks[0].sessionId,dream.id);
+  assert.equal(f.calls.callbacks[0].tool,'dream_read_dialogue');
+});
+test('platform library revise and soft-delete tools are allowed for daily/think and denied for work/dream',async t=>{
+  const f=await fixture(t);
+  const daily=await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+  const think=await f.b.session({...config('think'),kind:'think',platformLibraryTools:true,toolScopes:[]});
+  const work=await f.b.session({...config('work'),kind:'work',platformLibraryTools:true,toolScopes:[]});
+  const dream=await f.b.session({...config('dream'),kind:'dream',platformLibraryTools:true,toolScopes:[]});
+  const writeTools=['library_search','library_read','library_record','library_revise','library_mark_delete','library_cancel_delete'];
+  await f.b.deliver(daily.id,{inputId:'daily-lib',text:'hi',libraryTools:writeTools});
+  await f.b.deliver(think.id,{inputId:'think-lib',text:'hi',libraryTools:writeTools});
+  assert.deepEqual([...f.calls.toolsByAgent.get(daily.remoteSessionId).keys()],writeTools);
+  assert.deepEqual([...f.calls.toolsByAgent.get(think.remoteSessionId).keys()],writeTools);
+  for(const denied of ['library_revise','library_mark_delete','library_cancel_delete']){
+    await assert.rejects(f.b.deliver(work.id,{inputId:'work-bad-'+denied,text:'w',libraryTools:[denied]}),/INVALID_PLATFORM_LIBRARY_TOOLS/);
+    await assert.rejects(f.b.deliver(dream.id,{inputId:'dream-bad-'+denied,text:'d',libraryTools:[denied]}),/INVALID_PLATFORM_LIBRARY_TOOLS/);
+  }
 });
 test('accepted or unknown send suppresses duplicate final reply',async t=>{const f=await fixture(t);const s=await f.b.session(config());await f.b.deliver('daily',{inputId:'m',text:'hello'});await f.calls.toolsByAgent.get(s.remoteSessionId).get('send_message').execute({text:'sent'},{callId:'c',signal:AbortSignal.timeout(1000)});f.finish(s.remoteSessionId,'duplicate');await tick();assert.equal((await f.b.input('daily','m')).text,'');});
 test('failed DSH turn is never reported completed',async t=>{const f=await fixture(t);const s=await f.b.session(config());await f.b.deliver('daily',{inputId:'m',text:'hello'});f.finish(s.remoteSessionId,'partial',{kind:'error',error:{message:'fixture failure'}});await tick();assert.equal((await f.b.input('daily','m')).status,'failed');});
@@ -192,4 +336,48 @@ test('title auxiliary hook uses durable Core ownership and frozen policy even af
  const proof=f.b.store.get('native-aux-prompt-observed','owned-title-worker');assert.equal(proof.source,'owned-frozen-session-policy');assert.deepEqual(Object.keys(proof.partSha256),['system','inputIntro']);assert.ok(!JSON.stringify(proof).includes('FROZEN INTRO'));
  await f.b.session({...config('legacy-title'),promptPolicy:undefined});const legacy=f.b.store.get('session','legacy-title');
  assert.equal(f.ctx.bail('native-aux-prompt/render',{kind:'sessionTitle',sessionId:legacy.remoteId,variables:{}}),undefined);
+});
+
+test('bad attachment falls back to text and the next turn is accepted',async t=>{
+ const f=await fixture(t),s=await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+ f.ctx.attachments={async saveImages(){throw Error('bad image')}};
+ const image={inputId:'bad',text:'keep me',images:[{data:'YWJj',mimeType:'image/png'}]};
+ const status=await f.b.deliver('daily',image);
+ assert.match(status.attachmentWarning,/未能载入/);
+ assert.equal(f.b.store.get('input','bad').input.images,undefined);
+ await f.b.deliver('daily',image);
+ assert.equal(f.calls.prompt,1);
+ f.finish(s.remoteSessionId);await tick();
+ assert.equal((await f.b.deliver('daily',{inputId:'next',text:'hello'})).status,'running');
+});
+test('pre-submit failure is terminal and does not lock the session',async t=>{
+ const f=await fixture(t);await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+ const bind=f.b.bindPlatformTools.bind(f.b);
+ f.b.bindPlatformTools=()=>{throw Error('before submit')};
+ await assert.rejects(f.b.deliver('daily',{inputId:'first',text:'a'}),/before submit/);
+ assert.equal((await f.b.input('daily','first')).status,'failed');
+ f.b.bindPlatformTools=bind;
+ assert.equal((await f.b.deliver('daily',{inputId:'next',text:'b'})).status,'running');
+});
+test('authenticated delivery and steering accept a 3 MiB attachment',async t=>{
+ const f=await fixture(t);const daily=await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+ let received,blocks;
+ f.ctx.attachments={async saveImages(items){received=items[0].data.length;return [{id:'fixture'}]}};
+ const prompt=f.ctx.sessionController.prompt;
+ f.ctx.sessionController.prompt=r=>{blocks=r.content;return prompt(r)};
+ const token='x'.repeat(32),server=createBridgeServer(f.b,{token});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));
+ const url='http://127.0.0.1:'+server.address().port+'/sessions/daily/';
+ const assistantOrigin={channel:'fixture',peer:'owner'};
+ const images=[{data:Buffer.alloc(3*1024*1024).toString('base64'),mimeType:'image/png'}];
+ const post=(path,payload)=>fetch(url+path,{
+   method:'POST',headers:{Authorization:'Bearer '+token},body:JSON.stringify(payload),
+ });
+ const response=await post('deliver',{inputId:'img',text:'hi',assistantOrigin,images});
+ assert.equal(response.status,200);assert.equal(received,3*1024*1024);assert.equal(blocks[1].type,'image');
+ const steered=await post('steer',{inputId:'more-img',parentInputId:'img',text:'second image',assistantOrigin,images});
+ assert.equal(steered.status,200);
+ assert.equal((await steered.json()).status,'accepted');
+ const pending=f.agents.get(daily.remoteSessionId).inbox.nextStep.shift();
+ assert.equal(pending.content[1].type,'image');
 });

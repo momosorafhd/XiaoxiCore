@@ -39,8 +39,9 @@ class HistoryTests(unittest.TestCase):
     def test_unconfigured_sources_and_no_history_never_mean_empty(self):
         first = lambda *_: self.fail("first boot must not read account history")
         self.assertEqual(collect(first, "22", "11", None, 100), [])
+        self.assertEqual(collect(lambda *_: {"messages": []}, "22", "11", 99, 100), [])
         with self.assertRaisesRegex(PlatformError, "未能覆盖"):
-            collect(lambda *_: {"messages": []}, "22", "11", 99, 100)
+            collect(lambda *_: {"messages": None}, "22", "11", 99, 100)
         with self.assertRaisesRegex(PlatformError, "无法证实"):
             collect(lambda *_: {"messages": [event(1, 99)]}, "22", "11", 99, 100)
         history = {"messages": [event(2, 91), event(3, 99, sender=22)]}
@@ -213,3 +214,9 @@ class TransportTests(unittest.TestCase):
                     self.assertFalse(client.errors, client.errors)
                 finally:
                     client.close()
+
+    def test_owner_message_normalizes_cr_and_crlf_newlines(self):
+        raw = event(99, 123, text="第一行\r第二行\r\n第三行\n第四行")
+        parsed = owner_message(raw, "22", "11")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["text"], "第一行\n第二行\n第三行\n第四行")

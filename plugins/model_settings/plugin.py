@@ -9,8 +9,8 @@ from xixi_core.model_settings import binding_options, bounded_id, normalize_bind
 from xixi_core.platform.errors import PlatformError
 
 
-PURPOSES = ("daily", "work", "consolidation", "dream", "leisure")
-SESSION_PURPOSES = {"daily": "daily", "work": "work", "idle": "consolidation", "maintenance": "consolidation",
+PURPOSES = ("daily", "think", "work", "consolidation", "dream", "leisure")
+SESSION_PURPOSES = {"daily": "daily", "think": "think", "work": "work", "idle": "consolidation", "maintenance": "consolidation",
                     "dream": "dream", "leisure": "leisure"}
 
 
@@ -22,9 +22,11 @@ class Settings:
 
     def _read(self):
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            state = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {"revision": 1, "bindings": dict.fromkeys(PURPOSES)}
+        state["bindings"].setdefault("think", None)
+        return state
 
     def _write(self, state):
         fd, name = tempfile.mkstemp(prefix=".model-settings-", dir=self.path.parent)

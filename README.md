@@ -1,27 +1,63 @@
-# XiaoxiCore · 小希助手框架
+# XiaoxiCore · Agent 部署入口
 
-在 Linux 上运行的单主人私聊助手。Core 管理 QQ 消息队列、角色和提示词、记忆、日记、后台任务及主人管理台。部署者管理自己的 DSH（DeepSeek Harness，模型与会话宿主）和 SnowLuma（QQ 的 OneBot 渠道）。本仓库提供它们与 Core 之间的适配代码。
+目标是在一台 Linux 主机上部署一个独立的 QQ 私聊助手。先验证本机管理台，再接用户自己的 DSH（DeepSeek Harness，会话与工具执行宿主）和 OneBot（QQ 消息协议）。仓库提供 Core、桥接插件和通用提示模板。DSH、模型、QQ 客户端、账号和角色卡由部署者提供。
 
-## 从哪里开始
+## 1. 确认实例边界
 
-| 你想做什么 | 入口 |
+从仓库根目录执行命令。使用普通 Linux 用户、Python 3.12+、SQLite、时区数据和独立工作目录。确认 18910、18766、18912 三个回环端口可用。接入工具前与用户确认 DSH 可访问的目录和权限，后台工作能执行命令。
+
+**已有实例直接走升级流程**。停止收件，备份原版本、配置、数据目录、桥账本和 DSH profile（启动配置）。在副本上验证新版本，沿用原配置、凭据和数据路径。源码换位置时同步更新 plugins_dir 和 DSH 插件 URI。已有角色和注入可能覆盖新默认值，逐项检查日常发信、深思派单与做梦模板。回退时恢复成套备份。
+
+## 2. 新建实例
+
+~~~sh
+umask 077
+I="${XDG_CONFIG_HOME:-$HOME/.config}/xiaoxi-core"
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-platform.lock
+mkdir -p -m 700 "$I"
+cp -n examples/user.json "$I/user.json"
+~~~
+
+让用户在本机填写 `$I/user.json`，并将自己的 UTF-8 纯文本角色卡保存为 `$I/role.md`。不要把账号、密码、令牌或角色正文粘贴到部署报告。三个字段都使用字符串。
+
+| 字段 | 用途 |
 | --- | --- |
-| 查看首次公开版实际测过的范围 | [验证记录](docs/验证范围.md) |
-| 在本机打开管理台，再接入真实私聊 | [Linux 本机部署](docs/本机部署.md) |
-| 把部署或二次开发交给 AI agent | [AGENTS.md](AGENTS.md) |
-| 从其他设备打开管理台，或给 DSH 网页加统一登录 | [局域网和可选单点登录](docs/LAN.md) |
-| 使用高级原生提示覆盖、升级或回退宿主补丁 | [DSH 版本与补丁](docs/DSH.md) |
-| 开发插件、理解收发和记忆链路、运行测试 | [架构与开发](docs/开发与验收.md) |
+| username | 主人的称呼，和角色卡一起写入 daily.role，与管理台登录无关 |
+| qq | 接受私聊的主人 QQ |
+| bot_qq | 登录 OneBot 的机器人 QQ，必须与主人不同 |
 
-默认配置只监听 `127.0.0.1:18910`，使用空数据目录、新建的管理密码和离线消息桥。管理台可独立使用。真实私聊需要在管理台填写主人 QQ 和机器人 QQ，连接两个桥，再启动助手收件。面向 Linux 用户；其他系统由部署者自行适配。
+~~~sh
+.venv/bin/python scripts/init_instance.py "$I"
+.venv/bin/python -c 'import getpass; print(getpass.getpass("管理密码（至少 14 字符）"))' |
+  .venv/bin/python run.py platform --config "$I/platform.json" --data "$I/data" --init-password-stdin
+~~~
 
-```text
-主人私聊 → SnowLuma → 消息桥校验账号 → 助手队列 → DSH 会话桥 → 模型
-                                        ↑                 ↓
-                                        └─ 记忆检索、工作回交 ─┘
-主人 QQ  ← SnowLuma ← 消息桥核对收件人 ← 助手接收本轮结果
-```
+密码由用户在交互终端输入。初始化只执行一次，遇到已有实例会拒绝覆盖。两个输入文件只在初始化时读取。之后通过管理台修改角色与注入、消息桥账号。配置、数据库和 private 目录全部留在仓库外。
 
-记忆在模型选择搜索、读取工具后进入上下文。停机期间的来信按消息编号补收，手机可以保持在线。新实例若给另一位主人使用，应使用独立的 Core 数据目录、DSH 工作目录和会话账本。
+## 3. 启动并验证
 
-维护者可以用合成模型和本机协议对端复验。真实账号是否连通、模型是否按预期调用工具，需要在部署者自己的环境验收。原创代码采用 MIT 许可。[LICENSE](LICENSE) · [第三方说明](THIRD_PARTY.md)
+~~~sh
+I="${XDG_CONFIG_HOME:-$HOME/.config}/xiaoxi-core"
+set -a
+. "$I/private/core.env"
+set +a
+.venv/bin/python run.py platform --config "$I/platform.json" --data "$I/data"
+~~~
+
+在另一终端执行 `curl -fsS http://127.0.0.1:18910/health`。让用户登录 [本机管理台](http://127.0.0.1:18910)，检查模块无异常、角色卡已加载。此时 QQ 离线，助手停止收件。服务化时保留相同用户、环境文件、路径与工作目录。
+
+## 4. 对接用户的运行环境
+
+1. **DSH** 由部署 Agent 自行安装或适配已有宿主。参照[插件加载示例](docs/本机部署.md#接入自己的-dsh)，保留现有 profile 条目，将插件指向本仓库的 `packages/xixi-bridge/src/existing-dsh-plugin.mjs`，configFile 指向 `$I/private/bridge.json` 的绝对路径。初始化已生成凭据和两端配置，跳过手工生成步骤。核对桥监听 18766、回调 18910，启用 DSH 桥，在模型设置选择可用模型。若宿主接口不匹配，先适配并验证[桥接契约](docs/DSH.md)，保持助手停收。
+2. **QQ** 让用户登录 SnowLuma 或兼容端。OneBot 反向 WebSocket 使用 Universal，连接 `ws://127.0.0.1:18912/xixi-onebot`，令牌取自 `$I/private/onebot.token`。管理台将主人私聊消息桥从离线改为接收反向连接，保存并重载。容器部署需单独配置监听地址、允许来源和挂载目录，见[接入说明](docs/本机部署.md#接入-qq-和主人白名单)。
+3. **收件** 桥连接与账号核对成功后，启用助手，在「助手运行」启动收件。得到用户授权后验证一次私聊收发、非主人过滤和停机补收。确认每条消息只处理一次，发信有 QQ 回执。失败时先查事件与回执，避免重复发送。
+4. **选配** 自主活动会主动运行模型、设置闹钟并可能联系主人，确认需求再启用。文件管理依赖独立 Unix 套接字服务和审计库，默认关闭。向量检索需另备编码器与权重。局域网访问见 [LAN](docs/LAN.md)。
+
+## 5. 回报验收结果
+
+分别报告管理台、角色加载、DSH 桥、真实模型、QQ 收发、补收和选配模块的结果。未测项写明原因。不要用回环模拟结果代替实际送达。
+
+消息进入 Core 后先入库，再由 daily（日常对话）决定是否调用 send_message。难题经 ask_think 交给 think（深思调度），由它派发 work（独立执行）。daily 和 think 共用角色，work 不加载角色卡。通用调度、交接、记忆整理、做梦和唤醒模板可在管理台编辑。
+
+[测试范围](docs/验证范围.md) · [代码与验收](docs/开发与验收.md) · [MIT](LICENSE) · [第三方说明](THIRD_PARTY.md)

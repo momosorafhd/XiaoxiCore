@@ -1,0 +1,50 @@
+{% extends 'base.html' %}{% set active='channels' %}{% set page='model-channels' %}{% block title %}模型渠道 · 小希管理台{% endblock %}
+{% block final_styles %}<link rel="stylesheet" href="{{request.script_root}}/static/model-channels.css">{% endblock %}
+{% block scripts %}<script defer src="{{request.script_root}}/static/model-channels.js"></script>{% endblock %}
+{% block content %}{{heading('模型渠道','工作空间')}}
+<p id="catalog-status" role="status" aria-live="polite">正在读取渠道…</p>
+<div id="catalog" class="provider-layout" inert>
+  <aside class="panel source-panel" aria-label="模型渠道列表">
+    <div class="section-head"><h2>渠道</h2><button type="button" class="secondary" id="new-source">＋ 新增</button></div>
+    <div id="source-list"></div>
+  </aside>
+  <section class="panel provider-panel" aria-labelledby="source-title">
+    <header class="section-head"><div><h2 id="source-title">模型渠道</h2><p class="muted" id="source-info"></p></div>
+      <a class="text-button" href="{{request.script_root}}/group-chat">群聊模型选择 ↗</a></header>
+    <div id="source-tabs" class="source-tabs" aria-label="渠道视图">
+      <button type="button" id="models-tab" aria-controls="model-view">模型列表</button>
+      <button type="button" id="config-tab" aria-controls="source-config">渠道配置</button>
+    </div>
+    <section id="model-view">
+      <div class="model-tools">
+        <input type="search" id="model-search" aria-label="搜索模型或绑定名" placeholder="搜索模型或绑定名称">
+        <select id="model-filter" aria-label="模型范围"><option value="all">全部模型</option><option value="bound">已绑定</option><option value="available">可添加</option></select>
+        <button type="button" id="discover" class="secondary">获取模型列表</button>
+        <button type="button" id="custom-model" class="primary">＋ 自定义模型</button>
+      </div>
+      <p id="list-count" class="muted"></p>
+      <ul id="model-rows" class="model-rows"></ul>
+      <div class="model-pages" id="model-pages" hidden><button type="button" id="models-prev" class="secondary">上一页</button><span id="page-count"></span><button type="button" id="models-next" class="secondary">下一页</button></div>
+    </section>
+    <form id="source-config" class="catalog-form" method="post" autocomplete="off" hidden>
+      <label>渠道名称<input id="channel-name" required maxlength="256"></label>
+      <label>接口类型<select id="channel-kind"><option value="openai_chat_completion">OpenAI 兼容聊天接口</option><option value="openai_responses">OpenAI Responses</option><option value="openrouter_chat_completion">OpenRouter</option></select></label>
+      <label>API 地址<input id="channel-base" type="url" required placeholder="https://api.example.com/v1"></label>
+      <label>API Key<input id="channel-key" type="password" autocomplete="new-password" maxlength="4096"></label>
+      <p id="key-note" class="muted"></p>
+      <p id="credential-location" class="muted" hidden><a href="{{ request.script_root }}/credentials">在凭据库更新密钥</a> <code id="credential-ref"></code></p>
+      <details><summary>网络代理</summary><label>代理地址<input id="channel-proxy" type="url" placeholder="http://127.0.0.1:7890"></label><label class="check"><input type="checkbox" id="clear-proxy">移除已保存的代理</label><p id="proxy-note" class="muted"></p></details>
+      <div class="actions"><button type="submit" class="primary" value="discover">保存并获取模型</button><button type="submit" class="secondary" value="save">仅保存配置</button><button type="button" class="danger" id="remove-source">删除渠道</button></div>
+    </form>
+  </section>
+</div>
+<dialog id="binding-dialog" class="catalog-dialog" aria-labelledby="binding-title"><form id="binding-form" method="post" class="catalog-form">
+  <h2 id="binding-title"></h2><label>绑定名称<input id="binding-name" required maxlength="256" placeholder="插件引用的名称"></label>
+  <label>使用渠道<select id="binding-source" required></select></label><label>上游模型 ID<input id="binding-model" required maxlength="256"></label>
+  <label class="check"><input type="checkbox" id="binding-image">支持图像输入</label><label class="check"><input type="checkbox" id="binding-default">设为默认模型</label>
+  <p id="binding-status" role="status"></p><div class="actions"><button class="primary" type="submit">保存绑定</button><button type="button" class="secondary" id="cancel-binding">取消</button></div>
+</form></dialog>
+<dialog id="catalog-confirm" class="catalog-dialog" aria-labelledby="confirm-title">
+  <h2 id="confirm-title"></h2><p id="confirm-text"></p><p id="confirm-status" role="status"></p><div class="actions"><button type="button" id="cancel-action" class="secondary" autofocus>取消</button><button type="button" id="confirm-action" class="primary">确认</button></div>
+</dialog>
+{% endblock %}

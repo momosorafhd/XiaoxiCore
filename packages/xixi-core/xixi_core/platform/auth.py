@@ -1,4 +1,10 @@
-"""Password authentication, owner sessions and optional gateway integration."""
+"""Single-owner password login, independent of the console module.
+
+Password hashing, opaque session cookies and CSRF follow the existing owner's
+console (console/store.py and console/app.py, archived 2026-11-18). No old
+installation, encrypted vault or business database is loaded here. Only the
+password verifier is persistent; restarting the host expires browser sessions.
+"""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -189,6 +195,8 @@ class OwnerGateway:
     def login_destination(self, return_to, next_path):
         if return_to is not None:
             return return_to if return_to in self._return_urls else "/"
+        if next_path in ("/group-chat", "/group-chat/keys", "/model-channels", "/files/trash"):
+            return next_path
         if next_path == "/dsh/":
             return next((url for url in self._return_urls
                          if urlsplit(url).port in {None, 443} and urlsplit(url).path == "/dsh/"

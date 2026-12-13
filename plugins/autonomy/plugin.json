@@ -1,0 +1,8 @@
+{
+  "id": "autonomy",
+  "name": "自主活动",
+  "version": "0.1.0",
+  "api_version": 1,
+  "entry": "plugin.py:Plugin",
+  "requires": ["assistant"]
+}

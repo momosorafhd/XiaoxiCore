@@ -2,8 +2,8 @@
 'use strict';
 (() => {
  const by=id=>document.getElementById(id),INHERIT='__inherit__',BASE='/api/modules/model_settings/';
- const purposes={daily:'日常对话',consolidation:'闲时换聊',dream:'做梦',work:'工作',leisure:'摸鱼'};
- const notes={daily:'用于新建的日常会话，包括换聊完成后建立的会话。',consolidation:'用于生成换聊交接摘要。',dream:'用于整理记忆并写日记。',work:'每项后台工作在接纳时确定模型，完成后将结果交回日常对话。',leisure:'可保存，自动触发流程尚未接入。'};
+ const purposes={daily:'日常对话',think:'思考对话',consolidation:'旧版独立整理（停用）',dream:'做梦',work:'工作',leisure:'摸鱼'};
+ const notes={daily:'新建日常会话时生效，默认低思考。',think:'做梦后下次唤醒时新建，默认高思考。',consolidation:'闲时换聊沿用日常会话和模型。请在助手运行页编辑交接提示。',dream:'用于整理记忆并写日记。',work:'每项工作独立选用此模型，思考等级随派单指定，默认中思考。',leisure:'可保存，自动触发流程尚未接入。'};
  const modeNames={standard:'标准',minimal:'极简'};
  let settings=null,drafts={},catalog=null,catalogError='',saveIntent=null,saving=false,stash={};
  const newId=()=>globalThis.crypto?.randomUUID?.()||('model-settings-'+Date.now()+'-'+Math.random().toString(16).slice(2));
