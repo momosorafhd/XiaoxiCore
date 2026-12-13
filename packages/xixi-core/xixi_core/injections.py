@@ -4,6 +4,7 @@ Tool schemas remain runtime-owned; non-tool output instructions are editable. Ra
 in by the caller; this module does not retrieve Library records or execute code.
 """
 import json
+from .injection_upgrades import OLD_DEFAULTS, signature
 import re
 import string
 from .store import encode, decode
@@ -76,7 +77,7 @@ DEFAULTS = [
     definition('handoff.summary', '上次会话交接', '上一段会话的交接：\n{handoff}', 'start', ['daily'], 'handoff', 'handoff', 30),
     definition('handoff.originals', '保留原话呈现', '需要保留的原话：\n{selectedOriginals}', 'start', ['daily'], 'handoff', 'originals', 40),
     definition('stage.summaries', '当前阶段认识', '自我认识：\n{selfUnderstanding}\n\n对主人的认识：\n{ownerUnderstanding}', 'start', ['daily', 'think'], 'initial', 'stage_summaries', 45),
-    definition('message.owner', '主人消息正文', '发件人：{sender}\n时间：{sentAt}\n【提醒：回复主人必须调用 send_message 工具发送，直接输出文本主人看不到；无需打扰时可静默。】\n{text}', 'run', ['daily'], 'message', 'owner', 100),
+    definition('message.owner', '主人消息正文', '发件人：{sender}\n时间：{sentAt}\n【回复主人消息需要调用 send_message 工具发送，而不是直接输出。无需打扰时可静默。日常聊天（不包括严肃、深度话题或汇报等情况）要简短不要像技术报告。】\n{text}', 'run', ['daily'], 'message', 'owner', 100),
     definition('message.provenance', '输入来源与接收时间', '来源：{channel}；接收时间：{receivedAt}', 'run', ALL, 'message', 'input', 110),
     definition('message.reply', '引用消息呈现', '回复消息 {replyId}（{replySentAt}）：\n「{replyText}」', 'run', ALL, 'message', 'reply', 120),
     definition('message.attachments', '附件呈现', '附件：\n{attachments}', 'run', ALL, 'message', 'attachments', 130),
@@ -130,6 +131,7 @@ DEFAULTS = [
     definition('event.truncation', '长结果预览说明', '本轮仅提供简要结果；完整内容保存在 {resultRef}，可按需继续读取。', 'run', ['think'], 'format', 'format_only'),
 ]
 BY_ID = {item['id']: item for item in DEFAULTS}
+BY_ID['message.provenance']['enabled'] = False
 PLATFORM_ONLY = {'think.instructions', 'daily.dispatch', 'event.idle_tick', 'event.wakeup'}
 
 
@@ -149,7 +151,12 @@ class Injections:
         config = self._config()
         with self.store.tx():
             for item in self.default_items:
-                if self.store.one('SELECT id FROM injection_templates WHERE id=?', (item['id'],)):
+                row = self.store.one('SELECT * FROM injection_templates WHERE id=?', (item['id'],))
+                if row:
+                    if row['version'] == 1 and item['id'] in OLD_DEFAULTS:
+                        current = self._item(row)
+                        if signature(current) in OLD_DEFAULTS[item['id']] and signature(current) != signature(item):
+                            self._save(item, 2)
                     continue
                 saved = dict(item)
                 if item['id'] in LEGACY:

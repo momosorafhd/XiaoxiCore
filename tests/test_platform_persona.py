@@ -75,7 +75,10 @@ class PersonaTests(unittest.TestCase):
                    "attachments": [{"name": "照片", "id": "img-ref"}],
                    "replyTo": {"messageId": "q-0", "sentAt": "2026-11-18T12:00:00+00:00", "text": "前文"}}
         original = self.persona.run_text("daily", [message])
-        self.assertIn("来源：local", original)
+        self.assertNotIn("来源：local", original)
+        self.assertIn("send_message", original)
+        self.edit("message.provenance", enabled=True)
+        self.assertIn("来源：local", self.persona.run_text("daily", [message]))
         self.assertIn("img-ref", original)
         self.assertIn("前文", original)
         self.edit("message.owner", body="[{messageId}] 本轮：{text}")

@@ -60,6 +60,17 @@
   if(!item.literal&&(item.availableVariables||[]).length){const vars=el('details'),summary=el('summary','可用变量');vars.append(summary,el('p',item.availableVariables.map(x=>'{'+x+'}').join(' '),'core-caption'));form.append(vars);}
   const actions=el('div',undefined,'actions'),save=el('button','保存此项'),state=el('span','','muted');save.type='submit';actions.append(save,state);form.append(actions);details.append(form);
   const captureDraft=()=>{const data=new FormData(form);injectionDrafts.set(item.id,{name:data.get('name'),body:data.get('body'),placement:fixedPlacement?item.placement:data.get('placement'),order:item.formatOnly?item.order:Number(data.get('order')),enabled:data.has('enabled'),sessionKinds:fixedPlacement?item.sessionKinds:data.getAll('sessionKinds')});state.textContent='尚未保存。';};form.addEventListener('input',captureDraft);form.addEventListener('change',captureDraft);
+  if(!isMode && item.source==='core.injection-default' && !item.configKey){
+   const reset=el('button','载入默认正文');
+   reset.type='button';
+   reset.onclick=()=>{
+    body.value=item.originalBody;
+    if(item.id==='message.owner')enabled.checked=true;
+    if(item.id==='message.provenance')enabled.checked=false;
+    captureDraft();
+   };
+   actions.append(reset);
+  }
   bindForm(form,async data=>{
    const current=injectionItems.get(item.id),sessionKinds=fixedPlacement?current.sessionKinds:data.getAll('sessionKinds');if(!sessionKinds.length)throw new Error('至少选择一种适用会话。');
    const request={id:item.id,expectedVersion:current.version,name:data.get('name'),body:data.get('body'),placement:fixedPlacement?current.placement:data.get('placement'),order:item.formatOnly?item.order:Number(data.get('order')),enabled:data.has('enabled'),sessionKinds};

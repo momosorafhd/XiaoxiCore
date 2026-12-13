@@ -1,0 +1,25 @@
+name: Persona upgrades
+on:
+  push:
+    paths:
+      - 'packages/xixi-core/xixi_core/injection*.py'
+      - 'packages/xixi-core/xixi_core/modules/persona.py'
+      - 'packages/xixi-core/xixi_core/modules/console/static/persona.js'
+      - 'tests/test_prompt_upgrade.py'
+      - '.github/workflows/persona.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements-platform.lock
+      - run: node --check packages/xixi-core/xixi_core/modules/console/static/persona.js
+      - run: python -m unittest discover -s tests -v
