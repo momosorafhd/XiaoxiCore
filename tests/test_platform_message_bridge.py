@@ -73,6 +73,16 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaisesRegex(PlatformError, "没有继续向前"):
                 collect(pull, "22", "11", 100, 106, index, page_size=3)
 
+            gaps = {}
+            pages[77] = [event(77, 104)]
+            items = collect(pull, "22", "11", 100, 106, index, gaps=gaps)
+            self.assertEqual([x["id"] for x in items], ["77", "-9"])
+            self.assertEqual(gaps["11"]["started_at"], 104)
+            pages[0] = []
+            gaps.clear()
+            collect(pull, "22", "11", 100, 104, index, gaps=gaps, retry_gap=True)
+            self.assertEqual(gaps["11"]["stopped_at"], 100)
+
     def test_only_bound_private_input_including_attachment_only(self):
         parts = [{"type":"image", "data":{"file":"fixture-ref"}}]
         original = event(56, 100, parts=parts)

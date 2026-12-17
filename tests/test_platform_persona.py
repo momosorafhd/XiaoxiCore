@@ -114,7 +114,7 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("2026-11-18", dream["dream.instructions"])
         self.assertIn("library_search", dream["dream.instructions"])
         self.assertIn("library_read", dream["dream.instructions"])
-        self.assertNotIn("library_list", dream["dream.instructions"])
+        self.assertIn("library_list", dream["dream.instructions"])
 
         publish_calls = []
         candidate = self.persona.prepare_dream_summaries({"stageSummaries": {
@@ -137,7 +137,7 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("不可用", items["initial.library_deferred"]["runtimeHint"])
         self.assertIn("纠错一次", items["maintenance.retry"]["runtimeHint"])
         self.assertEqual(self.persona.library_unavailable_text("dream"), "")
-        self.assertIn("图书馆暂缓", self.persona.library_unavailable_text("daily"))
+        self.assertIn("图书馆暂时不可用", self.persona.library_unavailable_text("daily"))
         self.assertNotIn("initial.library_deferred", self.sections(self.persona.session_sections("daily")))
         self.edit("maintenance.retry", body="纠错正文 {previousError}")
         self.assertEqual(self.persona.maintenance_feedback("idle", "校验信息"), "纠错正文 校验信息")

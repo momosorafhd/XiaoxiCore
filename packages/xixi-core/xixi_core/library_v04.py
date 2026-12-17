@@ -21,7 +21,7 @@ import time
 from .raw_library import RawLibrary, canonical, parse_timestamp
 
 CATEGORIES = ('事实与经历','认识与判断','兴趣','黑话与名词解释','资料')
-SEARCH_CATEGORIES = CATEGORIES[1:]
+SEARCH_CATEGORIES = CATEGORIES
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS v04_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS v04_items(id TEXT PRIMARY KEY,category TEXT NOT NULL,title TEXT NOT NULL,
@@ -101,7 +101,7 @@ class V04Store:
                 if tables and 'v04_meta' not in tables:raise ValueError('目标不是v0.4数据库，旧生产库不得隐式迁移')
                 if 'v04_meta' in tables:
                     version=probe.execute("SELECT value FROM v04_meta WHERE key='schema_version'").fetchone()
-                    if version and json.loads(version[0])!=1:raise ValueError('不支持的图书馆数据库版本')
+                    if version and json.loads(version[0]) not in (1,2):raise ValueError('不支持的图书馆数据库版本')
             finally:probe.close()
         if os.name=='posix':
             from .privacy import private_sqlite
@@ -115,9 +115,31 @@ class V04Store:
         if tables and 'v04_meta' not in tables:
             self.db.close();raise ValueError('目标不是v0.4数据库，旧生产库不得隐式迁移')
         self.db.executescript(SCHEMA)
-        if self.get('schema_version') not in (None,1):
+        if self.get('schema_version') not in (None,1,2):
             self.db.close();raise ValueError('不支持的图书馆数据库版本')
-        self.put('schema_version',1)
+        with self.tx():
+            columns={r['name'] for r in self.all('PRAGMA table_info(v04_items)')}
+            for name,kind in [('eventTime','TEXT'),('reinforcedAt','REAL'),('tier',"TEXT NOT NULL DEFAULT 'ordinary'"),
+                              ('starred','INTEGER NOT NULL DEFAULT 0'),('lessRecall','INTEGER NOT NULL DEFAULT 0')]:
+                if name not in columns:
+                    self.execute(f'ALTER TABLE v04_items ADD COLUMN {name} {kind}')
+            self.execute("CREATE INDEX IF NOT EXISTS v04_directory ON v04_items(status,created,id)")
+            self.execute("CREATE INDEX IF NOT EXISTS v04_review ON v04_items(status,needs_review,id)")
+            self.execute("CREATE TABLE IF NOT EXISTS v04_use(item TEXT, day TEXT, stamp REAL, applied INTEGER DEFAULT 0, PRIMARY KEY(item,day))")
+            self.execute("CREATE TABLE IF NOT EXISTS v04_recall(seq INTEGER PRIMARY KEY, session TEXT, data TEXT)")
+            self.execute("CREATE INDEX IF NOT EXISTS v04_session ON v04_recall(session,seq)")
+            if 'sent_epoch' not in {r['name'] for r in self.all('PRAGMA table_info(xixi_raw_messages)')}:
+                self.execute('ALTER TABLE xixi_raw_messages ADD COLUMN sent_epoch REAL')
+            # Backfill only missing timestamps, including writes by an earlier release.
+            for row in self.execute("SELECT record_id,sent_at FROM xixi_raw_messages WHERE sent_epoch IS NULL"):
+                self.execute("UPDATE xixi_raw_messages SET sent_epoch=? WHERE record_id=?",
+                             (parse_timestamp(row['sent_at']), row['record_id']))
+            self.execute("CREATE INDEX IF NOT EXISTS raw_time ON xixi_raw_messages(sent_epoch)")
+            self.execute("CREATE INDEX IF NOT EXISTS raw_peer_time ON xixi_raw_messages(conversation,sent_epoch)")
+            self.execute("CREATE INDEX IF NOT EXISTS raw_channel_id ON xixi_raw_messages(json_extract(payload,'$.channelMessageId'))")
+            self.execute("CREATE INDEX IF NOT EXISTS raw_object_id ON xixi_raw_messages(object_id)")
+            self.execute("CREATE INDEX IF NOT EXISTS raw_receipt_time ON xixi_raw_receipts(record_id,created)")
+            self.put('schema_version',2)
         if os.name=='posix':private_sqlite(target)
 
     @contextmanager
@@ -202,6 +224,7 @@ class LibraryV04:
         value=dict(row)
         for source,destination in [('source_refs','sourceRefs'),('tags','tags'),('aliases','aliases')]:
             value[destination]=json.loads(value.pop(source))
+        for key in ('starred','lessRecall'):value[key]=bool(value[key])
         value['needsReview']=bool(value.pop('needs_review'));value['kind']='memory'
         return value
 
@@ -217,9 +240,9 @@ class LibraryV04:
         self.store.execute('INSERT INTO v04_operations VALUES(?,?,?)',(request_id,digest,canonical(result)))
         return result
 
-    def _save_item(self,item,request_id):
+    def _save_item(self,item,request_id,*,reinforcement=None):
         if not isinstance(item,dict) or item.get('category') not in CATEGORIES:raise ValueError('必须明确选择五个并列分类之一')
-        if set(item)-{'id','expectedVersion','kind','category','title','body','summary','tags','aliases','sourceRefs','needsReview','status'}:
+        if set(item)-{'id','expectedVersion','kind','category','title','body','summary','tags','aliases','sourceRefs','needsReview','status','starred','eventTime'}:
             raise ValueError('条目含未支持字段；v0.4没有子分类')
         text(item.get('body'),'body');text(item.get('title',''),'title',True,2000)
         text(item.get('summary',''),'资料摘要' if item['category']=='资料' else 'summary',item['category']!='资料',20000)
@@ -238,16 +261,32 @@ class LibraryV04:
                'body':item['body'],'summary':item.get('summary',''),'tags':strings(item.get('tags',[]),'tags'),
                'aliases':strings(item.get('aliases',[]),'aliases'),'sourceRefs':strings(item.get('sourceRefs',[]),'sourceRefs'),
                'version':version,'status':item.get('status',old['status'] if old else 'active'),
-               'needsReview':item.get('needsReview',bool(old['needs_review']) if old else True),
+               'needsReview':item.get('needsReview',bool(old['needs_review']) if old else False),
                'created':old['created'] if old else now,'updated':now,'kind':'memory'}
-        if value['status'] not in {'active','delete_marked'}:raise ValueError('status无效')
-        self.store.execute('''INSERT INTO v04_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        if value['status'] not in {'active','inactive','delete_marked'}:raise ValueError('status无效')
+        value.update(eventTime=item.get('eventTime',old['eventTime'] if old else None),
+                     starred=item.get('starred',bool(old['starred']) if old else False),
+                     tier=old['tier'] if old else 'ordinary', reinforcedAt=old['reinforcedAt'] if old else None,
+                     lessRecall=bool(old['lessRecall']) if old else False)
+        if type(value['starred']) is not bool:raise ValueError('starred 必须为布尔值')
+        if value['eventTime'] is not None:
+            text(value['eventTime'],'eventTime',maximum=64)
+            parse_timestamp(value['eventTime'])
+        if reinforcement:value.update(reinforcement)
+        self.store.execute('''INSERT INTO v04_items(id,category,title,body,summary,tags,aliases,source_refs,version,status,
+         needs_review,created,updated,eventTime,starred,tier,reinforcedAt,lessRecall) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
          category=excluded.category,title=excluded.title,body=excluded.body,summary=excluded.summary,tags=excluded.tags,
          aliases=excluded.aliases,source_refs=excluded.source_refs,version=excluded.version,status=excluded.status,
-         needs_review=excluded.needs_review,updated=excluded.updated''',
+         needs_review=excluded.needs_review,updated=excluded.updated,eventTime=excluded.eventTime,
+         starred=excluded.starred,tier=excluded.tier,reinforcedAt=excluded.reinforcedAt,lessRecall=excluded.lessRecall''',
          (item_id,value['category'],value['title'],value['body'],value['summary'],canonical(value['tags']),canonical(value['aliases']),
-          canonical(value['sourceRefs']),version,value['status'],int(value['needsReview']),value['created'],now))
+          canonical(value['sourceRefs']),version,value['status'],int(value['needsReview']),value['created'],now,value['eventTime'],value['starred'],value['tier'],value['reinforcedAt'],value['lessRecall']))
         self.store.execute('INSERT INTO v04_versions VALUES(?,?,?,?)',(item_id,version,canonical(value),now))
+        if reinforcement and self.store.one("SELECT 1 FROM v04_vector_jobs WHERE item_id=? AND version=? AND encoder=? AND state='completed'",(item_id,old['version'],self.encoder_id)):
+            # Ranking metadata does not change the text or its embedding.
+            for table in ('v04_keywords','v04_vectors','v04_vector_jobs'):
+                self.store.execute(f'UPDATE {table} SET version=? WHERE item_id=? AND version=?',(version,item_id,old['version']))
+            return self._receipt(request_id,digest,dict(value,indexStatus={'keyword':'ready','vector':'ready'}))
         self.store.execute('DELETE FROM v04_keywords WHERE item_id=?',(item_id,));self.store.execute('DELETE FROM v04_vectors WHERE item_id=?',(item_id,))
         self.store.execute("UPDATE v04_vector_jobs SET state='obsolete',updated=? WHERE item_id=? AND state IN ('pending','running','failed')",(now,item_id))
         if value['status']=='active':
@@ -271,7 +310,7 @@ class LibraryV04:
         return {'item':item,'versions':versions}
 
     def revise(self,item_id,expected_version,changes,request_id):
-        if not isinstance(changes,dict) or set(changes)-{'category','title','body','summary','tags','aliases','sourceRefs','needsReview','summaryUnchanged'}:
+        if not isinstance(changes,dict) or set(changes)-{'category','title','body','summary','tags','aliases','sourceRefs','needsReview','status','starred','eventTime','summaryUnchanged'}:
             raise ValueError('不支持的修订字段')
         with self.store.tx():
             prior,digest=self._prior(request_id,{'operation':'revise','id':item_id,'expectedVersion':expected_version,'changes':changes})
@@ -308,7 +347,7 @@ class LibraryV04:
             cats=strings(cats,'categories')
             if not cats or any(c not in CATEGORIES for c in cats):raise ValueError('分类无效')
         if regular and (not cats or any(c not in SEARCH_CATEGORIES for c in cats)):
-            raise ValueError('常规查询必须指定分类，且不包含事实与经历')
+            raise ValueError('常规查询必须指定有效分类')
         tags=strings(args.get('tags',[]),'tags')
         if args.get('tagMode','all') not in {'all','any'}:raise ValueError('tagMode必须为all/any')
         limit=integer(args.get('limit',10 if regular else 100),'limit',1,1000)
@@ -316,7 +355,7 @@ class LibraryV04:
         clauses=[];parameters=[]
         if cats:clauses.append('category IN ('+','.join('?' for _ in cats)+')');parameters.extend(cats)
         status=args.get('status','all' if args.get('includeDeleted') else 'active')
-        if status not in {'active','delete_marked','all'}:raise ValueError('status无效')
+        if status not in {'active','inactive','delete_marked','all'}:raise ValueError('status无效')
         if regular and status!='active':raise ValueError('常规查询不返回删除标记内容')
         if status!='all':clauses.append('status=?');parameters.append(status)
         if 'needsReview' in args:
@@ -345,7 +384,7 @@ class LibraryV04:
         page=self.page(criteria)
         items=[]
         for item in page['items']:
-            brief={key:item[key] for key in ('id','category','title','summary','tags','aliases','version','status','needsReview','updated')}
+            brief={key:item[key] for key in ('id','category','title','summary','tags','aliases','version','status','needsReview','updated','eventTime','starred','tier','reinforcedAt','lessRecall')}
             brief['fullTextTool']='get'
             if item['category']!='资料':
                 brief['excerpt']=item['body'][:500]
@@ -410,7 +449,7 @@ class LibraryV04:
         ordered=sorted(ranks,key=lambda key:(-ranks[key],key));items=[]
         for key in ordered[offset:offset+limit]:
             item=selected[key];value={k:item[k] for k in ('id','category','title','summary','tags','version','status','needsReview')}
-            value['match']={'keyword':key in keyword,'semantic':key in semantic};value['fullTextTool']='get'
+            value['match']={'keyword':key in keyword,'semantic':key in semantic};value['fullTextTool']='library_read'
             if item['category']!='资料':value['excerpt']=item['body'][:500];value['excerptTruncated']=len(item['body'])>500
             items.append(value)
         current=self.store.all("SELECT i.id,i.version,j.state FROM v04_items i LEFT JOIN v04_vector_jobs j ON j.item_id=i.id AND j.version=i.version AND j.encoder=? WHERE i.status='active'",(self.encoder_id,))
@@ -589,7 +628,7 @@ class LibraryV04:
     def _dream_intent(batch_id,day,result):
         return {'operation':'dream','batch':batch_id,'day':day,'memories':result.get('memories',[]),'diary':result.get('diary')}
 
-    def apply_dream(self,batch,result,*,require_memory_sources=True):
+    def apply_dream(self,batch,result,*,require_memory_sources=False):
         if not isinstance(result,dict) or not isinstance(result.get('memories',[]),list) or not isinstance(result.get('diary'),dict):
             raise ValueError('做梦结果需要memories与diary')
         refs=set(batch['sourceIds']);snapshot={x['id']:x for x in batch.get('existingMemories',[])}
@@ -695,6 +734,7 @@ class LibraryV04:
 
 
 class V04Archive(RawLibrary):
+    indexed_time = True
     mode='library-v0.4-sqlite'
 
     def __init__(self,store,clock=time.time):
@@ -721,8 +761,10 @@ class V04Archive(RawLibrary):
     def resolve_message(self,message_id):
         row=self.store.one('SELECT record_id FROM xixi_raw_messages WHERE record_id=? OR object_id=? ORDER BY rowid LIMIT 1',(message_id,message_id))
         if row:return self.read_message(row['record_id'])
-        for row in self.store.all('SELECT record_id,payload FROM xixi_raw_messages ORDER BY rowid'):
-            if json.loads(row['payload']).get('channelMessageId')==message_id:return self.read_message(row['record_id'])
+        row = self.store.one("""SELECT record_id FROM xixi_raw_messages
+            WHERE json_extract(payload,'$.channelMessageId')=? ORDER BY rowid LIMIT 1""", (message_id,))
+        if row:
+            return self.read_message(row['record_id'])
         raise ValueError('原话不存在')
 
     def query_messages(self,criteria=None):
@@ -744,7 +786,32 @@ class V04Archive(RawLibrary):
         matched.sort();selected=matched[offset:offset+limit]
         return {'items':[self.read_message(x[2]) for x in selected],'pagination':{'offset':offset,'limit':limit,'total':len(matched),'nextOffset':offset+len(selected) if offset+len(selected)<len(matched) else None}}
 
-    def _render(self,item):
+    @staticmethod
+    def _quote_id(reply):
+        if isinstance(reply, str):
+            return reply
+        if isinstance(reply, dict):
+            return next((reply[k] for k in ('id','messageId','recordId','channelMessageId')
+                         if isinstance(reply.get(k), (str,int)) and reply[k]), None)
+
+    def _quotes(self, items):
+        ids = list(dict.fromkeys(key for item in items if (key := self._quote_id(item.get('replyTo')))))
+        if not ids:
+            return {}
+        # Preserve resolve_message priority: record/object identity before channel number.
+        rows = self.store.all("""WITH ids AS (SELECT value FROM json_each(?))
+            SELECT record_id,object_id,payload FROM xixi_raw_messages
+            WHERE record_id IN ids OR object_id IN ids OR json_extract(payload,'$.channelMessageId') IN ids
+            ORDER BY rowid""", (canonical(ids),))
+        primary, fallback = {}, {}
+        for row in rows:
+            payload = json.loads(row['payload'])
+            primary.setdefault(row['record_id'],payload)
+            primary.setdefault(row['object_id'],payload)
+            fallback.setdefault(payload.get('channelMessageId'),payload)
+        return fallback | primary
+
+    def _render(self,item,quotes):
         state=''
         if item['direction']=='outbound':
             status=item['receipts'][-1].get('status','unknown') if item.get('receipts') else 'unknown'
@@ -752,10 +819,7 @@ class V04Archive(RawLibrary):
         lines=[item['sentAt']+' '+item['sender']+'〔'+item['id']+state+'〕',item['text']]
         reply=item.get('replyTo')
         if reply:
-            quote=None;identity=reply if isinstance(reply,str) else next((reply.get(k) for k in ('id','messageId','recordId','channelMessageId') if reply.get(k)),None) if isinstance(reply,dict) else None
-            if identity:
-                try:quote=self.resolve_message(identity)
-                except ValueError:pass
+            quote = quotes.get(self._quote_id(reply))
             if quote is None and isinstance(reply,dict) and isinstance(reply.get('text'),str):quote=reply
             if quote:lines+=['引用 '+str(quote.get('sentAt','时间未提供'))+' '+str(quote.get('sender',''))+'：',str(quote.get('text',''))]
             else:lines.append('引用原文暂不可用。')
@@ -784,35 +848,70 @@ class V04Archive(RawLibrary):
         offset=integer(args.get('offset',0),'offset',0,10000000);char_offset=integer(args.get('charOffset',0),'charOffset',0,10000000)
         through=args.get('throughSeq',self.store.one('SELECT COALESCE(MAX(rowid),0) n FROM xixi_raw_messages')['n'])
         integer(through,'throughSeq',0,1000000000)
-        query={k:args[k] for k in ('conversationId','from','to') if args.get(k)};query.update(limit=1000,throughSeq=through)
-        items=[];position=0
-        while True:
-            page=self.query_messages(dict(query,offset=position));items.extend(page['items'])
-            if page['pagination']['nextOffset'] is None:break
-            position=page['pagination']['nextOffset']
+        clauses, params = ['rowid<=?'], [through]
+        if args.get('conversationId'):
+            clauses.append('conversation=?')
+            params.append(args['conversationId'])
+        for key, op in [('from','>='), ('to','<=')]:
+            if args.get(key):
+                clauses.append('sent_epoch'+op+'?')
+                params.append(parse_timestamp(args[key]))
+        where = ' AND '.join(clauses)
+        table = ' FROM xixi_raw_messages WHERE ' + where
+        recent = integer(args['recent'],'recent',1,1000) if args.get('recent') is not None else None
+        # SQLite rowid breaks timestamp ties and freezes membership across cursor pages.
+        count_sql = 'SELECT count(*) n' + table
+        if recent and not args.get('around'):
+            count_sql = 'SELECT count(*) n FROM (SELECT 1' + table + ' LIMIT ?)'
+            total = self.store.one(count_sql, [*params, recent])['n']
+        else:
+            total = self.store.one(count_sql, params)['n']
+        start, stop = 0, total
         if args.get('around'):
-            anchor=self.resolve_message(args['around']);index=next((i for i,item in enumerate(items) if item['recordId']==anchor['recordId']),None)
-            if index is None:raise ValueError('中心消息不在所选范围')
-            before=integer(args.get('before',10),'before',0,1000);after=integer(args.get('after',10),'after',0,1000)
-            items=items[max(0,index-before):index+after+1]
-        if args.get('recent') is not None:items=items[-integer(args['recent'],'recent',1,1000):]
+            anchor = self.resolve_message(args['around'])
+            row = self.store.one('SELECT sent_epoch,rowid seq' + table + ' AND record_id=?',
+                                 [*params, anchor['recordId']])
+            if not row:
+                raise ValueError('中心消息不在所选范围')
+            index = self.store.one(count_sql + ' AND (sent_epoch,rowid)<(?,?)',
+                                   [*params, row['sent_epoch'], row['seq']])['n']
+            start = max(0, index - integer(args.get('before',10),'before',0,1000))
+            stop = min(total, index + 1 + integer(args.get('after',10),'after',0,1000))
+        if recent:
+            start = max(start, stop - recent)
+        total = stop - start
+        size = max(0, min(limit, total - offset))
+        fields = 'SELECT record_id,payload,fingerprint'
+        if recent and not args.get('around'):
+            rows = self.store.all(fields + table + ' ORDER BY sent_epoch DESC,rowid DESC LIMIT ? OFFSET ?',
+                                  [*params, size, max(0, total-offset-size)])[::-1]
+        else:
+            rows = self.store.all(fields + table + ' ORDER BY sent_epoch,rowid LIMIT ? OFFSET ?',
+                                  [*params, size, start+offset])
+        items = {r['record_id']: dict(json.loads(r['payload']), recordId=r['record_id'],
+                                      archiveFingerprint=r['fingerprint'], receipts=[]) for r in rows}
+        for receipt in self.store.all("""SELECT record_id,payload,created,request_id FROM xixi_raw_receipts
+                WHERE record_id IN (SELECT value FROM json_each(?)) ORDER BY created,rowid""", (canonical(list(items)),)):
+            items[receipt['record_id']]['receipts'].append(dict(json.loads(receipt['payload']),
+                recordedAt=receipt['created'], requestId=receipt['request_id']))
         output='私聊记录〔时区 '+timezone+'；按发送时间排列〕\n\n';returned=[];next_offset=None;next_char=0
-        for index in range(offset,min(len(items),offset+limit)):
-            item=items[index];rendered=self._render(item)+'\n\n';start=char_offset if index==offset else 0
+        quotes = self._quotes(items.values())
+        for index, item in enumerate(items.values(), offset):
+            rendered=self._render(item, quotes)+'\n\n';start=char_offset if index==offset else 0
             if start>=len(rendered):continue
             part=rendered[start:start+max(0,maximum-len(output))]
             if not part:next_offset=index;next_char=start;break
             output+=part;returned.append({'id':item['id'],'recordId':item['recordId'],'sentAt':item['sentAt'],'charFrom':start,'charTo':start+len(part),'complete':start+len(part)>=len(rendered)})
             if start+len(part)<len(rendered):next_offset=index;next_char=start+len(part);break
         else:
-            if offset+limit<len(items):next_offset=offset+limit
+            if offset+limit<total:next_offset=offset+limit
         next_cursor=None
         if next_offset is not None:
             continuation={k:v for k,v in args.items() if k not in {'cursor','maxChars','charOffset','offset'}}
             continuation.update(offset=next_offset,charOffset=next_char,throughSeq=through)
             next_cursor=base64.urlsafe_b64encode(canonical(continuation).encode()).decode()
         return {'text':output,'items':returned,'range':{'from':args.get('from'),'to':args.get('to'),'timezone':timezone},
-                'pagination':{'offset':offset,'charOffset':char_offset,'totalMessages':len(items),'nextOffset':next_offset,'nextCharOffset':next_char,'nextCursor':next_cursor},'originalTextUnchanged':True}
+                'pagination':{'offset':offset,'charOffset':char_offset,'totalMessages':total,'nextOffset':next_offset,'nextCharOffset':next_char,'nextCursor':next_cursor},'originalTextUnchanged':True}
 
     def chat_search(self,args):
         if not isinstance(args,dict):raise ValueError('原话搜索参数无效')

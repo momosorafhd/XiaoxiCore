@@ -64,6 +64,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         try:
             self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS dream_seen(ref TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS dream_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, order_no INTEGER UNIQUE);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS messages (
                     seq INTEGER PRIMARY KEY,
@@ -105,8 +107,18 @@ class Store:
                 UPDATE deliveries SET status='unknown',error='进程中断，发送结果待核实，勿自动重发'
                     WHERE status='sending';
                 CREATE INDEX IF NOT EXISTS messages_status_order ON messages(status, order_no);
+                CREATE INDEX IF NOT EXISTS messages_input_ref ON messages(input_ref);
+                CREATE INDEX IF NOT EXISTS messages_reply_ref ON messages(reply_ref);
+                CREATE INDEX IF NOT EXISTS deliveries_reply_ref ON deliveries(reply_ref);
+                CREATE TRIGGER IF NOT EXISTS dream_refs_changed AFTER UPDATE OF input_ref,reply_ref ON messages
+                WHEN NEW.order_no IS NOT NULL AND (NEW.input_ref IS NOT NULL OR NEW.reply_ref IS NOT NULL)
+                BEGIN
+                    INSERT OR REPLACE INTO dream_changes(order_no) VALUES(NEW.order_no);
+                END;
             """)
             fields = {row["name"] for row in self.db.execute("PRAGMA table_info(messages)")}
+            if "archive_attempted" not in fields:
+                self.db.execute("ALTER TABLE messages ADD COLUMN archive_attempted INTEGER NOT NULL DEFAULT 0")
             if "reply_at" not in fields:
                 self.db.execute("ALTER TABLE messages ADD COLUMN reply_at REAL")
             if "recovery_announced" not in fields:
@@ -153,7 +165,33 @@ class Store:
         estimated = stopped_at is None and previous.get("last_alive_at") is not None
         if estimated:
             stopped_at = previous["last_alive_at"]
+        # Persist the merged boundary before replacing the previous heartbeat.
+        pending = self.get("failed_windows", []) or [self.get("failed_window")]
+        pending += self.get("reconnect_windows", [])
+        progress = self.get("startup_unread", {})
+        if progress.get("state") == "pulling" and not progress["window"].get("history_gap"):
+            pending.append(progress["window"])
+        starts = {}
+        gap = self.get("channel_gap")
+        if gap is not None:
+            pending.append({"stopped_at": gap})
+        for old in pending:
+            if not old or old.get("stopped_at") is None:
+                continue
+            if not old.get("accounts"):
+                boundary = old.get("default_start", old["stopped_at"])
+                stopped_at = min(stopped_at, boundary) if stopped_at is not None else boundary
+            for account in old.get("accounts") or old.get("account_starts", {}):
+                boundary = old.get("account_starts", {}).get(account, old["stopped_at"])
+                starts[account] = min(starts.get(account, boundary), boundary)
+            estimated = True
+        default = stopped_at
+        if starts and default is None:
+            default = now
+        if starts:
+            stopped_at = min([*starts.values()] + ([] if default is None else [default]))
         window = {
+            **({"default_start": default, "account_starts": starts} if starts else {}),
             "stopped_at": stopped_at,
             "started_at": now,
             "duration_seconds": max(0, now - stopped_at) if stopped_at is not None else None,
@@ -164,6 +202,8 @@ class Store:
                 "UPDATE messages SET status='interrupted' WHERE status='started'"
             ).rowcount
             self._release_held(self._next_order())
+            self._put("channel_gap", None)
+            self._put("reconnect_windows", [])
             self._put("desired_running", True)
             self._put("runtime", {"started_at": now, "last_alive_at": now, "stopped_at": None})
             self._put("last_outage", window if stopped_at is not None else None)
@@ -208,7 +248,7 @@ class Store:
         self.db.executemany("UPDATE messages SET order_no=? WHERE seq=?",
                             [(order + offset, row["seq"]) for offset, row in enumerate(rows)])
 
-    def finish_pull(self, messages, window, *, retry=False, error=None, cancelled=False, failures=None):
+    def finish_pull(self, messages, window, *, retry=False, error=None, cancelled=False, failures=None, gaps=None):
         with self.db:
             order = self._next_order()
             count = 0
@@ -233,18 +273,39 @@ class Store:
             if window["stopped_at"] is None and not error and not cancelled:
                 state = "first_start"
             status = {"state": state, "count": count, "window": window}
+            history = self.get("history_gaps", [])
+            if window.get("history_gap") and window in history:
+                history.remove(window)
+                if error or cancelled:
+                    history.append(window)
+            if gaps and not cancelled:
+                if not error:
+                    status["state"] = "partial"
+                for gap in gaps:
+                    if gap not in history:
+                        history.append(gap)
+            self._put("history_gaps", history)
             pending = self.get("failed_windows", [])
             legacy = self.get("failed_window")
             if not pending and legacy:
                 pending.append(legacy)
+            if not retry and not window.get("reconnect"):
+                # This startup pull spans all earlier gaps, including interrupted retries.
+                pending = []
             if retry and window in pending:
                 pending.remove(window)
             if error or cancelled:
                 status["error"] = error or "补收已中断"
+            if (error or cancelled) and not window.get("history_gap") and window["stopped_at"] is not None:
                 failed = dict(window)
-                if failures:
+                if failures and not cancelled:
                     status["accounts"] = failures
                     failed["accounts"] = list(failures)
+                    if "account_starts" in window:
+                        starts = {oid: min(window["default_start"], window["account_starts"].get(oid, window["default_start"]))
+                                  for oid in failures}
+                        failed.update(account_starts=starts, stopped_at=min(starts.values()))
+                        failed["duration_seconds"] = max(0, failed["started_at"] - failed["stopped_at"])
                 if failed not in pending:
                     pending.append(failed)
             self._put("failed_windows", pending)
@@ -384,6 +445,16 @@ class Store:
         return [dict(row) for row in self.db.execute(
             "SELECT * FROM deliveries WHERE order_no=? AND (? IS NULL OR input_id=?) ORDER BY rowid", (order, turn, turn))]
 
+    def local_quote(self, channel, peer, target):
+        args = (channel, peer, target)
+        row = self.db.execute("SELECT payload FROM messages WHERE channel=? AND peer=? AND message_id=?", args).fetchone()
+        if row:
+            return "主人", json.loads(row[0])["text"]
+        row = self.db.execute("SELECT body FROM deliveries WHERE channel=? AND peer=? AND receipt=? AND status='sent'",
+                              args).fetchone()
+        if row:
+            return "助手", row[0]
+
     def reserve_delivery(self, request, turn, session, order, message, text):
         with self.db:
             self.db.execute("""INSERT INTO deliveries(request_id,input_id,session_id,order_no,channel,peer,body,status)
@@ -415,10 +486,31 @@ class Store:
             self.db.execute("UPDATE emergency_notifications SET status=? WHERE session_id=? AND input_id=?",
                             (status, session, turn))
 
+    def _archive_floor(self):
+        # Freeze the pre-upgrade boundary. Later dreams can pass holes in the archive.
+        floor = self.get("archive_repair_floor")
+        if floor is not None:
+            return floor
+        through = self.get("dream_cursor", 0)
+        for row in self.db.execute("SELECT data FROM meta WHERE key LIKE 'dream_coverage:%'"):
+            progress = json.loads(row[0])
+            through = max(through, progress.get("through", 0), progress.get("floor", 0),
+                          *progress.get("days", {}).values())
+        return through
+
     def pending_archives(self):
+        through = self._archive_floor()
         return [(r[0], json.loads(r[1])) for r in self.db.execute("""
-            SELECT DISTINCT m.order_no,m.payload FROM messages m JOIN deliveries d ON d.order_no=m.order_no
-            WHERE d.status='sent' AND d.reply_ref IS NULL ORDER BY m.order_no""")]
+            SELECT order_no,payload FROM messages
+            WHERE order_no>? AND archive_attempted=0 AND status IN ('completed','failed','interrupted') AND input_ref IS NULL
+            UNION
+            SELECT m.order_no,m.payload FROM messages m JOIN deliveries d ON d.order_no=m.order_no
+            WHERE m.order_no>? AND m.archive_attempted=0 AND d.status='sent' AND d.reply_ref IS NULL ORDER BY 1""", (through, through))]
+
+    def finish_archive_repair(self, order, source):
+        with self.db:
+            self.db.execute("UPDATE messages SET input_ref=coalesce(input_ref,?),archive_attempted=1 WHERE order_no=?",
+                            (source, order))
 
     def pending_recovery(self, channel, peer, before_order):
         return self.db.execute("""
@@ -490,13 +582,16 @@ class Store:
     def dream_material(self, zone, limit=0, *, automatic, today=None):
         day = today or datetime.now(zone).date().isoformat()
         progress = self._dream_progress(zone)
-        floor = max(progress["floor"], progress["days"].get(day, 0))
+        # Preserve the legacy high-water mark. A later receipt may belong to an older order.
+        floor = max([progress["floor"], *progress["days"].values()])
+        through = max(floor, progress.get("through", 0))
+        # Scan only new orders and those linked again after the last snapshot.
         # The assistant stores delivery metadata. The model reads the corresponding
         # bodies independently from Library through the dream dialogue tool.
         rows = self.db.execute("""
             WITH eligible AS (
                 SELECT m.* FROM messages m
-                WHERE order_no>? AND (status IN ('completed','failed') OR (status='interrupted' AND input_ref IS NOT NULL))
+                WHERE (order_no>? OR order_no IN (SELECT order_no FROM dream_changes)) AND (status IN ('completed','failed') OR (status='interrupted' AND input_ref IS NOT NULL))
             ), refs AS (
                 SELECT order_no,input_ref AS ref,json_extract(payload,'$.time') AS stamp,0 AS side,0 AS seq
                 FROM eligible
@@ -508,11 +603,11 @@ class Store:
                 FROM eligible m WHERE reply IS NOT NULL AND NOT EXISTS
                     (SELECT 1 FROM deliveries d WHERE d.order_no=m.order_no AND d.status='sent')
             )
-            SELECT order_no, ref, stamp FROM refs WHERE ref IS NOT NULL ORDER BY order_no,side,seq
-        """, (floor,))
+            SELECT order_no, ref, stamp FROM refs WHERE ref IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dream_seen WHERE dream_seen.ref=refs.ref) ORDER BY order_no,side,seq
+        """, (through,))
         chosen, orders = {}, set()
         for order, ref, stamp in rows:
-            if stamp is None or datetime.fromtimestamp(stamp, zone).date().isoformat() != day:
+            if stamp is None:
                 continue
             if limit and order not in orders and len(orders) >= limit:
                 break
@@ -520,20 +615,42 @@ class Store:
             chosen.setdefault(ref, (stamp, order))
         if not chosen:
             return None
-        end = max(orders)
+        end = max(max(orders), progress.get("through", 0))
         if automatic and progress.get("attempt_day") == day and progress["attempt_order"] == end:
             return None
         return day, end, tuple(sorted(chosen, key=lambda ref: chosen[ref][0]))
 
+    def dream_start(self, refs):
+        # References may be interleaved by delayed outbound receipts.
+        return self.db.execute("""SELECT min(order_no) FROM (
+            SELECT order_no FROM messages WHERE input_ref IN (SELECT value FROM json_each(?))
+            OR reply_ref IN (SELECT value FROM json_each(?))
+            UNION ALL SELECT order_no FROM deliveries WHERE reply_ref IN (SELECT value FROM json_each(?)))""",
+            (encode(refs),)*3).fetchone()[0] or 0
+
     def start_dream(self, zone, day, last_order):
         progress = self._dream_progress(zone)
+        progress["change_seq"] = self.db.execute("SELECT coalesce(max(seq),0) FROM dream_changes").fetchone()[0]
         progress["attempt_day"] = day
         progress["attempt_order"] = last_order
         self.update(**{f"dream_coverage:{zone}": progress})
 
-    def finish_dream(self, zone, day, last_order, now, **handoff):
+    def finish_dream(self, zone, day, last_order, now, *, covered=None, **handoff):
         progress = self._dream_progress(zone)
-        progress["days"][day] = max(progress["days"].get(day, 0), last_order)
+        progress["through"] = last_order
+        if covered is None:
+            progress["floor"] = last_order
         progress["attempt_day"] = None
         progress["attempt_order"] = None
-        self.update(last_dream_at=now, **{f"dream_coverage:{zone}": progress}, **handoff)
+        with self.db:
+            self.db.execute("DELETE FROM dream_changes WHERE seq<=? AND order_no<=?",
+                            (progress.get("change_seq", 0), last_order))
+            self.db.executemany("INSERT OR IGNORE INTO dream_seen VALUES (?)", ((ref,) for ref in covered or ()))
+            if self.get("archive_repair_floor") is None:
+                self._put("archive_repair_floor", self._archive_floor())
+            # Incoming messages wait for the new daily session while the dream runs.
+            self._put("owner_waiting_at_wake", self.has_queued_owner())
+            self._put("last_dream_at", now)
+            self._put(f"dream_coverage:{zone}", progress)
+            for key, value in handoff.items():
+                self._put(key, value)

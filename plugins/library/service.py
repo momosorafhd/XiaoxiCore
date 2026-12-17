@@ -6,18 +6,37 @@ from uuid import uuid4
 from xixi_core.library_v04 import CATEGORIES, SEARCH_CATEGORIES, fingerprint, integer, strings, text
 from xixi_core.raw_library import canonical
 
+from .recall import Recall
+
 
 class LibraryService:
-    def __init__(self, backend, library_timezone):
+    def __init__(self, backend, library_timezone, options=None):
+        self.policy = Recall(backend, library_timezone, options or {})
         self._backend = backend
         self.timezone = library_timezone
         self._archive_lock = Lock()
+
+    def recall(self, query, session, message, *, pending=None):
+        if pending is None:
+            return self.policy.recall(query, session, message)
+        return self.policy.recall(query, session, message, pending=pending)
+
+    def settle_steer(self, ticket, accepted):
+        self.policy.settle_steer(ticket, accepted)
+
+    def review_references(self, session):
+        return self.policy.review_references(session)
+
+    def reinforce(self):
+        return self.policy.reinforce()
 
     def dispatch(self, operation, args=None, request_id=None):
         if args is not None and not isinstance(args, dict):
             raise ValueError("图书馆操作参数须为对象")
         args = dict(args or {})
         operation = operation.removeprefix("library.")
+        if operation == "feedback":
+            return self.policy.feedback(args, request_id)
         if operation == "search":
             nested = args.get("filter", {})
             categories = {"categories", "category"}
@@ -26,6 +45,37 @@ class LibraryService:
         if operation == "chat_history":
             args.setdefault("timezone", self.timezone.key)
         return self._backend.dispatch(operation, args, request_id)
+
+    def directory(self, args, *, dream=False):
+        args = dict(args)
+        rotate = dream and not (set(args) - {"offset", "limit"})
+        if rotate:
+            args.setdefault("offset", self._backend.store.get("review_offset", 0))
+        args["limit"] = integer(args.get("limit", 10), "limit", 1, 30)
+        if rotate:
+            # Stable order and bounded projection. A year of entries should not load a year of bodies.
+            offset = integer(args["offset"], "offset", 0, 10000000)
+            limit = args["limit"]
+            with self._backend.store.tx() as store:
+                total = store.one("SELECT count(*) AS n FROM v04_items WHERE status='active'")["n"]
+                if offset >= total:
+                    offset = 0
+                rows = store.all("""SELECT id,version,category,substr(title,1,80) AS title,
+                    substr(coalesce(nullif(summary,''),body),1,120) AS summary,needs_review AS needsReview,
+                    tier,starred,lessRecall,eventTime FROM v04_items WHERE status='active'
+                    ORDER BY created,id LIMIT ? OFFSET ?""", (limit, offset))
+                following = offset+limit if offset+limit < total else None
+                store.put("review_offset", following or 0)
+            page = dict(items=rows, pagination=dict(total=total, offset=offset, limit=limit, nextOffset=following))
+        else:
+            page = self._backend.catalog_page(args)
+        for item in page["items"]:
+            item["summary"] = (item["summary"] or item.get("excerpt", ""))[:120]
+            item["title"] = item["title"][:80]
+            for key in ("excerpt", "excerptTruncated", "aliases", "tags"):
+                item.pop(key, None)
+            item["fullTextTool"] = "library_read"
+        return page
 
     def search(self, query, categories=None, **filters):
         args = dict(filters, query=query)
@@ -86,7 +136,7 @@ class LibraryService:
         originals = {item["id"]: item for item in existing_memories}
         entries, revised = [], set()
         for entry in memories:
-            if not isinstance(entry, dict) or set(entry) - {"id", "expectedVersion", "kind", "category", "title", "body", "summary", "tags", "aliases", "sourceRefs", "needsReview", "status"}:
+            if not isinstance(entry, dict) or set(entry) - {"id", "expectedVersion", "kind", "category", "title", "body", "summary", "tags", "aliases", "sourceRefs", "needsReview", "status", "eventTime", "starred"}:
                 raise ValueError("做梦记忆需要已登记的条目字段")
             entry = dict(entry)
             previous = None
@@ -111,10 +161,10 @@ class LibraryService:
                 strings(entry.get(field, []), field)
             if "needsReview" in entry and type(entry["needsReview"]) is not bool:
                 raise ValueError("needsReview 必须为布尔值")
-            if entry.get("status", "active") not in ("active", "delete_marked"):
+            if entry.get("status", "active") not in ("active", "inactive", "delete_marked"):
                 raise ValueError("记忆状态无效")
             refs = set(entry.get("sourceRefs", []))
-            if not refs or not refs <= (allowed | set(previous["sourceRefs"] if previous else [])):
+            if not refs <= (allowed | set(previous["sourceRefs"] if previous else [])):
                 raise ValueError("记忆须引用本批材料编号或修订条目的原有来源")
             entries.append(entry)
         return entries

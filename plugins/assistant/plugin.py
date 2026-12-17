@@ -6,6 +6,7 @@ import math
 import os
 import re
 import threading
+from xixi_core.injections import DAILY_REVIEW, HANDOFF
 import time
 import urllib.error
 import urllib.request
@@ -15,6 +16,7 @@ import uuid
 from xixi_core.config import DEFAULT as CORE_DEFAULTS
 from xixi_core.platform.errors import PlatformError
 
+from . import forwards
 from .state import Store, message_record
 from .work_events import EVENT_KINDS, WorkEvents
 
@@ -24,15 +26,19 @@ class _NoNtfyRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# The transport distinguishes commands never written from lost receipts.
+DEFINITE_SEND_FAILURES = {
+    "onebot_disconnected", "onebot_rejected", "onebot_busy", "onebot_wrong_recipient", "service_unavailable",
+}
 MIN_DREAM_INTERVAL = 12 * 60 * 60
 AUTONOMY_EVENTS = {"idle_tick", "wakeup"}
 DREAM_INTERRUPT_TIMEOUT = 120
 ENV_NAME_FIELDS = {"ntfyUrlEnv", "ntfyTokenEnv"}
 DEFAULTS = {
     "startOnEnable": False,
-    "startupUnreadPrompt": "以下消息在你停机期间收到。请结合附带的停机信息、消息原时间和当前会话，按正常对话流程处理并回复。",
-    "handoffPrompt": "在当前会话内写一张交接便签，保留已定事项、未完成工作和必要原话。只输出便签正文，不发消息。最多 12000 字。",
-    "dreamPrompt": "现在开始今天的睡前整理。",
+    "startupUnreadPrompt": "以下是停机期间的消息。按原时间和后续消息判断哪些还需要处理，已经完成或叫停的不用重做。",
+    "handoffPrompt": HANDOFF,
+    "dreamPrompt": "现在开始本批睡前回顾。",
     "maxBatchMessages": 12,
     "maxBatchChars": 16000,
     "ownerDebounceSeconds": 1.2,
@@ -75,6 +81,7 @@ class Plugin:
         self._condition = threading.Condition()
         self._send_lock = threading.Lock()
         self._delivery = None
+        self._review = None
         self._daily_cancel = None
         self._prioritize_owner = False
         self._think_delivery = None
@@ -98,6 +105,7 @@ class Plugin:
         self._last_archive_error = None
         self._last_ntfy_error = None
         self._no_dream_material = None
+        self._handoff_note = ""
         self._usage_checked = None
         self._think_usage_checked = None
         self._owner_debounce_first = None
@@ -144,7 +152,7 @@ class Plugin:
         context.http.register("GET", "/status", lambda _request: self.status())
         context.http.register("POST", "/start", lambda _request: self.start_receiving())
         context.http.register("POST", "/stop", lambda _request: self.stop_receiving())
-        context.http.register("POST", "/handoff", lambda _request: self._request_maintenance("handoff"))
+        context.http.register("POST", "/handoff", self._request_daily_handoff)
         context.http.register("POST", "/think-handoff", lambda _request: self._request_think_handoff())
         context.http.register("POST", "/dream", lambda _request: self._request_maintenance("dream"))
         context.http.register("POST", "/startup-unread", lambda _request: self._retry_pull())
@@ -205,12 +213,15 @@ class Plugin:
                     "pull_in_progress": self._pull is not None, "think_running": self._think_active,
                     "think_queue_depth": self._store.queued_think(),
                     "last_dream_at": self._store.get("last_dream_at"),
+                    "owner_waiting_at_wake": self._store.get("owner_waiting_at_wake", False),
                     "last_owner_message_at": owner_at, "last_owner_origin": self._store.get("last_owner_origin"),
                     "last_outage": self._store.get("last_outage"),
                     "unreplied_outbound_count": count, "last_outbound_at": last_outbound}
 
     def _status(self):
         last_dream_at = self._store.get("last_dream_at")
+        gaps = self._store.get("history_gaps", [])
+        retry = self._store.get("failed_window") or next(iter(gaps), None)
         return {
             "state": self._state,
             "activity": self._activity,
@@ -226,9 +237,10 @@ class Plugin:
             "think_running": self._think_active,
             "think_queue_depth": self._store.queued_think(),
             "startup_unread": self._store.get("startup_unread"),
-            "retry_window": self._store.get("failed_window"),
+            "retry_window": retry,
+            "history_gaps": gaps,
             "pending_windows": len(self._store.get("failed_windows", [])) or int(bool(self._store.get("failed_window"))),
-            "startup_unread_retry_available": self._store.get("failed_window") is not None,
+            "startup_unread_retry_available": retry is not None,
             "last_error": self._last_error,
             "last_archive_error": self._last_archive_error,
             "last_ntfy_error": self._last_ntfy_error,
@@ -250,11 +262,6 @@ class Plugin:
                 self._resume_on_start = False
                 self._runtime = {"started_at": now, "last_alive_at": now, "stopped_at": None}
                 self._last_activity_at = now
-                gap = self._store.get("channel_gap")
-                if gap is not None and window["stopped_at"] is not None:
-                    window.update(stopped_at=min(gap, window["stopped_at"]), estimated=True)
-                    window["duration_seconds"] = now - window["stopped_at"]
-                    self._store.update(channel_gap=None)
                 self._pull = (window, False)
                 self._state = "running"
                 if interrupted:
@@ -278,6 +285,7 @@ class Plugin:
                 self._store.finish_pull([], window, retry=retry, cancelled=True)
                 self._pull = None
             self._requested = None
+            self._handoff_note = ""
             self._prioritize_owner = False
             self._condition.notify_all()
         elif save_preference:
@@ -375,10 +383,31 @@ class Plugin:
                     return blocked
             if target == "think":
                 accepted = self._store.enqueue_think(message)
+                if accepted and kind == "idle_tick":
+                    self._schedule_review(data.get("ownerContactAt"))
             else:
                 accepted = self._store.enqueue(message, hold=self._pull is not None)
             self._condition.notify_all()
         return {"accepted": accepted, "duplicate": not accepted}
+
+    def _schedule_review(self, owner_at):
+        session = self._store.get("session_id")
+        if (session and owner_at and owner_at != self._store.get("reviewed_owner")
+                and self._store.get("turns_since_handoff", 0) and not self._store.has_queued_owner()):
+            self._review = (session, owner_at)
+
+    def _review_daily(self, session):
+        try:
+            try:
+                persona = self._service("persona")
+            except PlatformError:
+                persona = None
+            prompt = persona.review_prompt() if persona else DAILY_REVIEW
+            if prompt and not self._daily_cancel.is_set():
+                self._execute(session, [], kind="review", prompt=prompt, context={}, cancel_event=self._daily_cancel)
+        except Exception:
+            if not self._daily_cancel.is_set():
+                raise
 
     def _check_autonomy_event(self, data, message, target):
         kind = data["kind"]
@@ -510,6 +539,9 @@ class Plugin:
             received_at = time.time()
             accepted = self._store.enqueue(message, hold=self._pull is not None, owner_received_at=received_at)
             if accepted:
+                self._review = None
+                if self._activity == "review" and self._daily_cancel:
+                    self._daily_cancel.set()
                 if self._daily_cancel is not None:
                     self._prioritize_owner = True
                 debounce = float(self._config["ownerDebounceSeconds"])
@@ -528,7 +560,13 @@ class Plugin:
         if self._state != "running" or self._closing:
             raise PlatformError("assistant_not_running", "助手未接收渠道消息或启动新工作", 409)
 
-    def _request_maintenance(self, kind):
+    def _request_daily_handoff(self, request):
+        body = request.get_json() if request is not None and request.content_length else {}
+        if not isinstance(body, dict) or not isinstance(body.get("note", ""), str):
+            raise PlatformError("invalid_handoff_note", "留言应为文本")
+        return self._request_maintenance("handoff", note=body.get("note", "").strip())
+
+    def _request_maintenance(self, kind, *, note=""):
         with self._condition:
             self._require_running()
             if self._pull or self._pull_in_progress or self._requested or self._activity in {"dream", "handoff"}:
@@ -543,6 +581,7 @@ class Plugin:
                 if not self._dream_material(library, automatic=False):
                     raise PlatformError("dream_no_dialogue", "当前没有待整理的已处理对话", 409)
             self._requested = kind
+            self._handoff_note = note
             self._condition.notify_all()
             return self._status()
 
@@ -586,7 +625,7 @@ class Plugin:
             self._require_running()
             if self._pull or self._pull_in_progress or self._requested or self._activity:
                 raise PlatformError("assistant_busy", "请等待当前工作结束再补收", 409)
-            window = self._store.get("failed_window")
+            window = self._store.get("failed_window") or next(iter(self._store.get("history_gaps", [])), None)
             if window is None:
                 raise PlatformError("no_failed_unread", "当前没有可重试的启动补收", 409)
             self._store.update(startup_unread={"state": "pulling", "count": 0, "window": window})
@@ -623,7 +662,7 @@ class Plugin:
     def _dream_material(self, library, *, automatic):
         zone = library.timezone
         today = datetime.now(zone).date()
-        signature = (str(zone), today, self._store.latest_settled())
+        signature = (str(zone), today, self._store.latest_settled(), self._store.db.total_changes)
         if automatic and self._no_dream_material == signature:
             return None
         self._restore_reply_dates(library)
@@ -678,6 +717,13 @@ class Plugin:
             ratio_ready = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool)
                            and math.isfinite(ratio) and ratio >= self._config["handoffContextRatio"])
             if turns_ready or ratio_ready:
+                if self._store.get("reviewed_owner") != self._store.get("last_owner_message_at"):
+                    try:
+                        grace = self._service("autonomy").review_window()
+                    except (PlatformError, AttributeError):
+                        grace = None
+                    if grace and grace[0] <= idle < grace[1]:
+                        return None, None
                 return "handoff", None
             if self._usage_checked != (session_id, latest):
                 return "probe_usage", (session_id, latest)
@@ -720,6 +766,9 @@ class Plugin:
         self._heartbeat(now)
         if self._pull:
             return "startup_unread", self._pull
+        if self._prioritize_owner and not self._store.has_queued_owner():
+            self._prioritize_owner = False
+            self._reset_owner_debounce()
         if self._prioritize_owner:
             remaining = self._owner_debounce_remaining()
             if remaining > 0:
@@ -732,6 +781,7 @@ class Plugin:
         kind = self._requested
         manual = kind == "dream"
         self._requested = None
+        note, self._handoff_note = self._handoff_note, ""
         material = None
         if kind is None:
             if self._store.has_queued_owner():
@@ -746,6 +796,13 @@ class Plugin:
             dream_material = self._dream_due(now)
             if dream_material:
                 kind, material = "dream", dream_material
+            elif self._review:
+                session, owner_at = self._review
+                self._review = None
+                if session == self._store.get("session_id") and owner_at == self._store.get("last_owner_message_at"):
+                    self._store.update(reviewed_owner=owner_at)
+                    return "review", session
+                return None, None
             elif self._store.queued():
                 batch = self._store.claim_batch(self._config)
                 if batch is None:
@@ -771,7 +828,7 @@ class Plugin:
             zone, day, end, _ = material
             self._store.start_dream(zone, day, end)
             return kind, (*material, None if manual else self._store.get("last_owner_message_at"))
-        return kind, None
+        return kind, note if kind == "handoff" else None
 
     def _run(self):
         while True:
@@ -805,7 +862,7 @@ class Plugin:
                     self._activity = kind
                     pulling = self._pull is not None
                     self._pull_in_progress = pulling
-                    if not pulling and kind in {"chat", "startup_unread"}:
+                    if not pulling and kind in {"chat", "startup_unread", "review"}:
                         self._daily_cancel = threading.Event()
             if probe is not None:
                 probe_kind, probe_data = probe
@@ -817,8 +874,10 @@ class Plugin:
             try:
                 if pulling:
                     self._pull_unread(*data)
+                elif kind == "review":
+                    self._review_daily(data)
                 elif kind == "handoff":
-                    self._handoff()
+                    self._handoff(data)
                 elif kind == "dream":
                     if isinstance(data, BaseException):
                         raise data
@@ -1000,21 +1059,33 @@ class Plugin:
         return info["message"]
 
     def _pull_unread(self, window, retry):
-        messages, error, failures = [], None, {}
-        # Repair archive links from durable receipts only. Never replay a channel operation.
+        messages, error, failures, gaps = [], None, {}, []
+        # Repair settled inputs and confirmed replies without replaying channel operations.
         with self._condition:
             pending = self._store.pending_archives()
         for order, message in pending:
-            self._archive([order], [message])
+            if self._cancel.is_set():
+                break
+            repaired = self._archive([order], [message], repair=True)
+            if repaired is None:
+                break  # Library stopped or reloaded. Leave this and subsequent orders pending.
+            refs = repaired.get(order)
+            with self._condition:
+                self._store.finish_archive_repair(order, refs[0] if refs else None)
         try:
             result = self._service("message_bridge").pull_unread(
                 window["stopped_at"], window["started_at"], cancel_event=self._cancel,
+                **({"account_starts": window["account_starts"], "default_start": window["default_start"]}
+                   if window.get("account_starts") else {}),
+                **({"retry_gap": True} if window.get("history_gap") else {}),
                 **({"accounts": window["accounts"]} if window.get("accounts") else {}),
             )
-            if isinstance(result, dict) and result.get("failures"):
-                failures = result["failures"]
-                error = self._report_error("startup_unread", RuntimeError("；".join(
-                    f"账号尾号 {oid[-4:]} {reason}" for oid, reason in failures.items())))
+            if isinstance(result, dict) and (result.get("failures") or result.get("gaps")):
+                gaps = result.get("gaps", [])
+                failures = result.get("failures", {})
+                if failures:
+                    error = self._report_error("startup_unread", RuntimeError("；".join(
+                        f"账号尾号 {oid[-4:]} {reason}" for oid, reason in failures.items())))
                 result = result["messages"]
             if not isinstance(result, list):
                 raise ValueError("消息桥没有返回完整的未读消息列表")
@@ -1027,12 +1098,14 @@ class Plugin:
                     raise ValueError("消息桥返回了停机窗口之外的来信")
             messages = sorted(recovered, key=lambda message: message["time"])
         except Exception as exc:
+            gaps = []
+            failures = {}  # malformed results prove coverage for no account
             error = self._report_error("startup_unread", exc)
         with self._condition:
             cancelled = self._cancel.is_set()
             if cancelled:
                 error = error or "助手工作因插件停止而中断"
-            self._store.finish_pull([] if cancelled else messages, window, retry=retry, error=error, cancelled=cancelled, failures=failures)
+            self._store.finish_pull([] if cancelled else messages, window, retry=retry, error=error, cancelled=cancelled, failures=failures, gaps=gaps)
             # Release and admit realtime under the same lock as queue promotion.
             self._pull = None
             pending = self._store.get("reconnect_windows", [])
@@ -1072,7 +1145,7 @@ class Plugin:
         )
         if not isinstance(result, str):
             raise RuntimeError("DSH 未返回有效文本")
-        if kind not in {"chat", "startup_unread", "think"} and not result.strip():
+        if kind not in {"chat", "startup_unread", "think", "review"} and not result.strip():
             raise RuntimeError("DSH 未返回最终文本")
         return result
 
@@ -1109,10 +1182,10 @@ class Plugin:
             try:
                 receipt = self._service("message_bridge").send(message, text)
                 if not isinstance(receipt, dict) or not receipt.get("id"):
-                    raise ValueError("缺少渠道回执")
+                    raise PlatformError("onebot_invalid_receipt", "缺少渠道回执", 502)
             except Exception as exc:
                 code = getattr(exc, "code", type(exc).__name__)
-                definite = code in {"onebot_rejected", "onebot_busy", "onebot_wrong_recipient", "empty_reply", "service_unavailable"}
+                definite = code in DEFINITE_SEND_FAILURES or code == "empty_reply"
                 state = "failed" if definite else "unknown"
                 error = ("发送失败" if definite else "发送结果待核实，勿重发") + f"（{code}）"
                 with self._condition:
@@ -1173,22 +1246,49 @@ class Plugin:
                 else:
                     receipt = bridge.send_file(message, paths, bundle_name=bundle_name, validated=validated)
                 if not isinstance(receipt, dict) or not receipt.get("id"):
-                    raise ValueError("缺少渠道回执")
+                    raise PlatformError("onebot_invalid_receipt", "缺少渠道回执", 502)
             except Exception as exc:
                 code = getattr(exc, "code", type(exc).__name__)
-                definite = code in {
-                    "onebot_rejected", "onebot_busy", "onebot_wrong_recipient",
-                    "onebot_disconnected", "service_unavailable", "ValueError",
-                }
+                definite = code in DEFINITE_SEND_FAILURES or code == "ValueError"
                 state = "failed" if definite else "unknown"
                 detail = str(exc)[:200] if isinstance(exc, ValueError) else code
-                error = ("发送失败" if definite else "发送结果待核实，勿重发") + f"（{detail}）"
+                error = ("发送失败" if definite else "已尝试发送，未拿到回执，可请主人确认，勿重发") + f"（{detail}）"
                 with self._condition:
                     self._store.settle_delivery(request, state, error=error)
                 return {"status": state, "error": error}
             with self._condition:
                 self._store.settle_delivery(request, "sent", str(receipt["id"]), time.time())
             return {"status": "sent", "receipt": receipt}
+
+    def _present_private(self, row, cancel):
+        if any(isinstance(a, dict) and a.get("type") == "forward" for a in row.get("attachments", [])):
+            row = forwards.prepare(row, self._service("message_bridge"), self._context.data_dir / "forwards", cancel)
+        reply = row.get("replyTo")
+        if not (row.get("channel", "").startswith("onebot:") and isinstance(reply, dict) and reply.get("messageId")):
+            return row
+        target = str(reply["messageId"])
+        name, text = "", ""
+        try:
+            quote = self._service("message_bridge").quoted_message(row, target, cancel)
+            if quote:
+                name, parts = quote
+                if isinstance(parts, list):
+                    parts = [part for part in parts if part.get("type") != "reply"]
+                text = forwards.render_node({"message": parts})
+        except Exception:
+            # A missing or expired QQ reference must not interrupt the current turn.
+            pass
+        if not text:
+            with self._condition:
+                local = self._store.local_quote(row["channel"], row["peer"], target)
+            if local:
+                name, text = name or local[0], local[1]
+        text = text or reply.get("text") or "【未取得原文】"
+        body = f"【引用消息】\n【发件人】{name or '未知'}\n【引用正文】{text}\n【本轮正文】{row['text']}"
+        shown = dict(row, text=body, attachments=[a for a in row.get("attachments", [])
+                                                  if not isinstance(a, dict) or a.get("type") != "reply"])
+        shown.pop("replyTo", None)
+        return shown
 
     def _chat(self, kind, orders, messages, context):
         executed = False
@@ -1201,6 +1301,9 @@ class Plugin:
         cancel = self._daily_cancel
         reply_order = orders[-1]
         origin = (messages[-1]["channel"], messages[-1]["peer"])
+
+        def present(rows):
+            return [self._present_private(row, cancel) for row in rows]
 
         def steer_pending(deliver):
             with self._condition:
@@ -1219,7 +1322,7 @@ class Plugin:
                                                                exclude=recovery_orders)
                 extra_context = {"_deliveryId": f"{turn}-steer-{extra_orders[0]}", "inputRecoveryText": recovery,
                                  "thinkOutboundText": self._think_outbound_context(extra_synced)}
-                result = deliver(extra_messages, extra_context)
+                result = deliver(present(extra_messages), extra_context)
             except Exception as exc:
                 self._report_error("steer", exc)
                 result = "unknown"
@@ -1256,7 +1359,7 @@ class Plugin:
             if synced:
                 context["thinkOutboundText"] = self._think_outbound_context(synced)
             context["_steer_pending"] = steer_pending
-            self._execute(session, messages, kind=kind, prompt=prompt, context=dict(context, _deliveryId=turn),
+            self._execute(session, present(messages), kind=kind, prompt=prompt, context=dict(context, _deliveryId=turn),
                           cancel_event=cancel)
             executed = True
             self._guard_cancel()
@@ -1275,6 +1378,9 @@ class Plugin:
                 attempts = self._store.deliveries(reply_order)
             sent = [d for d in attempts if d["status"] == "sent"]
             problems = [d for d in attempts if d["status"] != "sent"]
+            if (session is None and status == "failed" and not attempts
+                    and all(m.get("source", "owner") == "owner" for m in messages)):
+                status = "interrupted"
             if status == "queued" and (sent or problems):
                 status = "interrupted"
             if problems:
@@ -1298,7 +1404,7 @@ class Plugin:
     def _think_outbound_context(rows):
         if not rows:
             return ""
-        return "思考对话已通过以下渠道通知主人，请结合本次来信继续交流。\n" + "\n\n".join(
+        return "【后台已发送给主人】请结合这次来信接着聊，不要重复发送。\n" + "\n\n".join(
             f"【{row['channel']}】{row['body']}" for row in rows)
 
     def _input_recovery(self, order, message, *, exclude=()):
@@ -1319,7 +1425,8 @@ class Plugin:
         text = persona.input_recovery_text(message, latest, len(rows) - len(latest))
         return text, [row["order_no"] for row in rows]
 
-    def _archive(self, orders, messages):
+    def _archive(self, orders, messages, *, repair=False):
+        """Return references, or None when a repair was deferred by the service gate."""
         references = {}
         try:
             library = self._service("library")
@@ -1340,8 +1447,12 @@ class Plugin:
                                 with self._condition:
                                     self._store.link_delivery(delivery["request_id"], order, *refs)
                     except Exception as exc:
+                        if repair and isinstance(exc, PlatformError) and exc.code == "service_unavailable":
+                            return None
                         self._report_error("archive_chat", exc, archive=True)
         except Exception as exc:
+            if repair and isinstance(exc, PlatformError) and exc.code == "service_unavailable":
+                return None
             self._report_error("archive_chat", exc, archive=True)
         return references
 
@@ -1381,8 +1492,10 @@ class Plugin:
             parts.append(f"独立工作「{title}」（{work.get('id', '')}，状态：{state}）")
         return "；".join(parts)
 
-    def _maintenance_output(self, session, messages, *, kind, context, parser):
+    def _maintenance_output(self, session, messages, *, kind, context, parser, note=""):
         prompt = self._handoff_prompt() if kind == "handoff" else self._config["dreamPrompt"]
+        if kind == "handoff" and note:
+            prompt += f"\n\n【主人留言】{note}"
         if kind == "dream":
             details = self._format_sleep_interruption(context.get("sleepInterruption") if isinstance(context, dict) else None)
             if details:
@@ -1433,7 +1546,7 @@ class Plugin:
             raise ValueError("换聊需要限长的交接摘要，保留原话须在数量限制内引用本批材料编号")
         return summary, [available[key] for key in dict.fromkeys(ids)]
 
-    def _handoff(self):
+    def _handoff(self, note=""):
         current = self._current_session()
         with self._condition:
             end = self._store.latest_settled()
@@ -1444,7 +1557,7 @@ class Plugin:
             previous = self._store.get("last_originals", [])
         # Keep references for validation locally. The daily session already contains the dialogue.
         sources = list(previous) + self._material_context(material, None)["sourceMessages"]
-        summary, originals = self._maintenance_output(current, [], kind="handoff", context={},
+        summary, originals = self._maintenance_output(current, [], kind="handoff", context={}, note=note,
             parser=lambda result: self._parse_handoff(result, sources))
         candidate = self._open_session(context={"handoff": summary, "selectedOriginals": originals})
         if candidate == current:
@@ -1452,6 +1565,21 @@ class Plugin:
         self._guard_cancel()
         with self._condition:
             self._store.update(**self._handoff_fields(candidate, summary, originals, end))
+
+    def allow_dream_evidence(self, session, result):
+        with self._condition:
+            self.require_dream(session, result["taskId"])
+            self._active_dream.setdefault("evidence", set()).update(result.get("artifactRefs", []))
+
+    def require_dream(self, session, task=None, *, evidence=None):
+        with self._condition:
+            active = self._active_dream
+            if not active or active["session"] != session or self._cancel.is_set():
+                raise PlatformError("dream_scope_inactive", "做梦会话已结束", 403)
+            if task is not None and task.removeprefix("task-result:") not in active["tasks"]:
+                raise ValueError("只能查阅本批任务结论")
+            if evidence is not None and evidence not in active.get("evidence", set()):
+                raise ValueError("只能读取本批已查阅任务结论列出的证据")
 
     def read_dream_dialogue(self, session, offset=0, char_offset=0):
         if (type(offset) is not int or offset < 0 or type(char_offset) is not int or char_offset < 0):
@@ -1461,6 +1589,9 @@ class Plugin:
             if active is None or session != active["session"] or self._cancel.is_set():
                 raise PlatformError("dream_scope_inactive", "做梦对话工具仅接受当前做梦会话", 403)
             refs = active["refs"]
+            start = (offset, char_offset)
+            if start > active.get("cursor", (0, 0)):
+                raise ValueError("请从上一页返回的 next 位置继续阅读")
         if offset > len(refs) or (offset == len(refs) and char_offset):
             raise ValueError("对话位置超出当日范围")
         library = self._maintenance_library()
@@ -1499,6 +1630,7 @@ class Plugin:
             if self._active_dream is not active or self._cancel.is_set():
                 raise PlatformError("dream_scope_inactive", "做梦会话已结束", 403)
             active["read"].update(item["id"] for item in items)
+            active["cursor"] = max(active.get("cursor", (0, 0)), (offset, char_offset))
         next_page = {"offset": offset, "charOffset": char_offset} if offset < len(refs) else None
         return {"day": active["day"], "total": len(refs), "items": items, "next": next_page}
 
@@ -1556,9 +1688,11 @@ class Plugin:
         with self._condition:
             current = self._store.get("session_id")
             prior = self._store.get("last_handoff") or self._store.get("handoff")
-        context = {"priorHandoff": prior or "", "dreamDialogue": {"date": day, "count": len(refs),
+        cutoff = time.time()
+        tasks = self._work.dream_tasks(self._store.get("dream_task_cutoff", self._store.get("last_dream_at") or 0), cutoff) if self._work else []
+        context = {"batchTasks": tasks, "priorHandoff": prior or "", "dreamDialogue": {"date": day, "count": len(refs),
                     "tool": "dream_read_dialogue"},
-                   "fixedRange": {"toSeq": end, "cutoffAt": datetime.now(timezone.utc).isoformat()}}
+                   "fixedRange": {"fromSeq": self._store.dream_start(refs), "toSeq": end, "cutoffAt": datetime.now(timezone.utc).isoformat()}}
         if stopped:
             context["sleepInterruption"] = stopped
         diary = library.dream_diary(day)
@@ -1569,7 +1703,7 @@ class Plugin:
         session = self._open_session(kind="dream", context=context)
         if session == current:
             raise RuntimeError("DSH 未建立独立的做梦会话")
-        active = {"session": session, "day": day, "refs": refs, "read": set()}
+        active = {"session": session, "day": day, "refs": refs, "read": set(), "tasks": {t["id"] for t in tasks}}
         request_id = f"dream-{uuid.uuid4().hex}"
 
         def parse(raw):
@@ -1578,8 +1712,8 @@ class Plugin:
                 raise ValueError("做梦结果需要 memories 数组和 diary 对象")
             with self._condition:
                 source_ids = [ref for ref in refs if ref in active["read"]]
-            if not source_ids:
-                raise ValueError("请先调用 dream_read_dialogue 查阅本次对话")
+            if not source_ids or active.get("cursor") != (len(refs), 0):
+                raise ValueError(f"请先调用 dream_read_dialogue 读完本批对话，继续位置 {active.get('cursor', (0, 0))}")
             handoff, originals = self._parse_handoff(json.dumps(
                 {"handoff": result.get("handoff"), "selectedOriginals": result.get("selectedOriginals", [])}),
                 [{"id": ref} for ref in source_ids])
@@ -1625,9 +1759,14 @@ class Plugin:
         else:
             publish()
         with self._condition:
-            fields = self._handoff_fields(candidate, handoff, originals, self._store.latest_settled())
+            fields = self._handoff_fields(candidate, handoff, originals, end)
             self._think_usage_checked = None
-            self._store.finish_dream(zone, day, end, time.time(), **fields,
-                                     think_session_id=None, think_generation=request_id,
+            self._store.finish_dream(zone, day, end, time.time(), covered=refs, **fields,
+                                     dream_task_cutoff=cutoff, think_session_id=None, think_generation=request_id,
                                      think_turns_since_handoff=0, think_session_usage=None,
                                      think_handoff_attempt_seq=self._store.latest_think_settled())
+        if hasattr(library, "reinforce"):
+            try:
+                library.reinforce()
+            except Exception as exc:
+                self._report_error("reinforce", exc)

@@ -1,5 +1,5 @@
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from xixi_core.platform.errors import PlatformError
 from xixi_core.qq_onebot_reverse import private_ipv4
@@ -56,7 +56,11 @@ class Plugin:
             index = config.get("historyIndex")
             if index is not None and (not isinstance(index, str) or not Path(index).is_absolute()):
                 raise ValueError("historyIndex 需要 SnowLuma 消息索引的绝对路径")
-        for key in ("mediaBaseDir", "mediaShareHostDir", "mediaShareContainerDir"):
+        container = config.get("mediaShareContainerDir", DEFAULT_SHARE_CONTAINER)
+        if (not isinstance(container, str) or not PurePosixPath(container).is_absolute()
+                or ".." in PurePosixPath(container).parts or "\\" in container):
+            raise ValueError("容器共享目录需要 Linux 绝对路径")
+        for key in ("mediaBaseDir", "mediaShareHostDir"):
             val = config.get(key)
             if val is not None and (not isinstance(val, str) or not val.strip() or not Path(val).is_absolute()):
                 raise ValueError(f"{key} 需要绝对路径")
@@ -123,7 +127,28 @@ class Plugin:
             self.last_input_error = type(exc).__name__
             self.ctx.logger.error("私聊输入未接纳（%s）", self.last_input_error)
 
-    def pull_unread(self, stopped_at, started_at, *, cancel_event=None, accounts=None):
+    def quoted_message(self, message, target, cancel):
+        peer = self._resolve_peer(message)
+        bot = self.config["botId"]
+        raw = self.transport.call("get_msg", {"message_id": int(target)}, cancel_event=cancel, timeout=3)
+        if (raw.get("message_type") != "private" or raw.get("group_id") not in (None, 0, "0", "")
+                or str(raw.get("message_id")) != target or str(raw.get("self_id", bot)) != bot):
+            return None
+        sender = raw.get("sender") or {}
+        author = str(sender.get("user_id") or raw.get("user_id"))
+        recipient = str(raw.get("target_id") or "")
+        if not ((author == peer and recipient in ("", "0", bot)) or (author == bot and recipient == peer)):
+            return None
+        name = str(sender.get("nickname") or sender.get("card") or "").strip()
+        return name or ("助手" if author == bot else "主人"), raw.get("message")
+
+    def forward_nodes(self, resource, cancel):
+        if not self.transport or not resource:
+            raise disconnected()
+        result = self.transport.call("get_forward_msg", {"id": str(resource)}, cancel_event=cancel)
+        return result.get("messages")
+
+    def pull_unread(self, stopped_at, started_at, *, cancel_event=None, accounts=None, account_starts=None, default_start=None, retry_gap=False):
         if stopped_at is None:
             return []
         if not self.transport:
@@ -138,21 +163,23 @@ class Plugin:
             return self.transport.call(action, params, cancel_event=cancel_event)
         if self.transport.stopping.is_set():
             raise disconnected()
-        merged, failures = [], {}
-        for oid in accounts or self.owner_ids:
+        merged, failures, gaps = [], {}, {}
+        for oid in accounts or dict.fromkeys([*self.owner_ids, *(account_starts or {})]):
             partial = []
             try:
                 if oid not in self.owner_ids:
                     raise PlatformError("owner_removed", "账号已解除绑定", 409)
-                merged.extend(collect(call, self.config["botId"], oid, stopped_at, started_at,
-                                      self.config.get("historyIndex"), partial=partial))
+                start = default_start if default_start is not None else stopped_at
+                start = min(start, (account_starts or {}).get(oid, start))
+                merged.extend(collect(call, self.config["botId"], oid, start, started_at,
+                                      self.config.get("historyIndex"), partial=partial, gaps=gaps, retry_gap=retry_gap))
             except PlatformError as exc:
                 merged.extend(partial)
                 failures[oid] = str(exc)
         # Stable ordering preserves each channel page's sequence even for equal timestamps.
         merged.sort(key=lambda item: item["time"])
-        if failures:
-            return {"messages": merged, "failures": failures}
+        if failures or gaps:
+            return {"messages": merged, "failures": failures, **({"gaps": list(gaps.values())} if gaps else {})}
         return merged
 
     def _media_settings(self):

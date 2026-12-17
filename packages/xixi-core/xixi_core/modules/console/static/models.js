@@ -3,7 +3,7 @@
 (() => {
  const by=id=>document.getElementById(id),INHERIT='__inherit__',BASE='/api/modules/model_settings/';
  const purposes={daily:'日常对话',think:'思考对话',consolidation:'旧版独立整理（停用）',dream:'做梦',work:'工作',leisure:'摸鱼'};
- const notes={daily:'新建日常会话时生效，默认低思考。',think:'做梦后下次唤醒时新建，默认高思考。',consolidation:'闲时换聊沿用日常会话和模型。请在助手运行页编辑交接提示。',dream:'用于整理记忆并写日记。',work:'每项工作独立选用此模型，思考等级随派单指定，默认中思考。',leisure:'可保存，自动触发流程尚未接入。'};
+ const notes={daily:'新建日常会话时生效，默认低思考。',think:'换聊或做梦完成后，下次唤醒时新建，默认高思考。',consolidation:'闲时换聊沿用日常会话和模型。请在助手运行页编辑交接提示。',dream:'用于整理记忆并写日记。',work:'每项工作独立选用此模型，思考等级随派单指定，默认中思考。',leisure:'保留配置项。自动摸鱼由思考对话处理，沿用思考模型。'};
  const modeNames={standard:'标准',minimal:'极简'};
  let settings=null,drafts={},catalog=null,catalogError='',saveIntent=null,saving=false,stash={};
  const newId=()=>globalThis.crypto?.randomUUID?.()||('model-settings-'+Date.now()+'-'+Math.random().toString(16).slice(2));

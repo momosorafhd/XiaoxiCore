@@ -14,8 +14,9 @@ from xixi_core.store import Store
 
 
 _MESSAGE_CONDITIONS = {"owner", "input", "reply", "attachments"}
-_DYNAMIC_TEMPLATES = {"initial.library_deferred", "maintenance.retry"}
+_DYNAMIC_TEMPLATES = {"daily.review", "initial.library_deferred", "maintenance.retry"}
 _RUNTIME_HINTS = {
+    "daily.review": "首次闲时唤醒时只在原日常会话回看一次，不向主人发送。",
     "initial.library_deferred": "图书馆不可用时，附在日常或独立工作的当次递交。恢复后不再附加。",
     "maintenance.retry": "换聊或做梦输出校验失败时，在原分析会话附带错误与固定范围，最多纠错一次。",
     "work.instructions": "创建独立工作时保存在工作会话的提示快照中。",
@@ -41,11 +42,26 @@ class PersonaDatabase(Store):
             raise
 
 
+DAILY_TEMPLATES = {
+    "daily.library": (
+        "图书馆是我的长期记忆和资料库。自动附带的相关记忆可能不全，需要时主动查。"
+        "主人指定的资料用 library_search 找到，再用 library_read 读正文。\n\n"
+        "值得留下的事可以主动记，写清时间、语境和适用范围，让以后的自己看得懂。"
+        "一般用默认设置，特别重要的才加星。"
+    ),
+}
+
+
 class PlatformInjections(Injections):
-    default_items = DEFAULTS
+    default_items = [
+        dict(item, body=DAILY_TEMPLATES[item["id"]], sessionKinds=["daily"])
+        if item["id"] in DAILY_TEMPLATES else item for item in DEFAULTS
+    ]
 
     def _item(self, row):
         item = super()._item(row)
+        if item["id"] in DAILY_TEMPLATES:
+            item["originalBody"] = DAILY_TEMPLATES[item["id"]]
         if item["id"] == "daily.role":
             other = [kind for kind in item["sessionKinds"] if kind in ("idle", "dream")]
             item.update(sessionKinds=["daily", "think", *other])
@@ -53,6 +69,10 @@ class PlatformInjections(Injections):
 
     def _values(self, kind, input, context, snapshot=None, trace=None):
         values, case, raw = super()._values(kind, input, context, snapshot, trace)
+        if case == "owner" and kind == "daily":
+            stamp = values["sentAt"]
+            if isinstance(stamp, str) and stamp[:8].isdigit() and stamp[8:9] == " ":
+                values["sentAt"] = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"
         values["runtime"] = context.get("runtime", "")
         values["timezone"] = context.get("timezone", values["timezone"])
         return values, case, raw
@@ -182,11 +202,17 @@ class PersonaStore(DreamsMixin):
     def session_sections(self, kind="daily", *, agent_preset="standard", context=None, runtime="existing"):
         with self.store.lock:
             bundle = self.injections.render_bundle(kind, context=self._context(context, runtime), agentPreset=agent_preset)
+            if kind == "dream":
+                bundle["promptSections"] = [s for s in bundle["promptSections"] if s["id"] != "daily.rules"]
             if kind == "think":
                 return [dict(section, placement="system") for section in bundle["promptSections"]
                         if section["id"] in {"daily.role", "initial.environment", "stage.summaries", "think.instructions"}]
             return [section for section in bundle["promptSections"]
                     if section["placement"] in {"system", "start"} and _active(section["id"]) and section["id"] not in _DYNAMIC_TEMPLATES]
+
+    def review_prompt(self):
+        item = self.injections.get("daily.review")
+        return item["body"] if item["enabled"] else ""
 
     def library_unavailable_text(self, kind):
         template = self.injections.get("initial.library_deferred")

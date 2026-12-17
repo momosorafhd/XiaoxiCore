@@ -167,8 +167,13 @@ class RawLibrary:
                 if prior['fingerprint'] != fingerprint or prior['payload'] != frozen:
                     raise ValueError('原话归档幂等标识内容冲突')
                 return {'recordId': prior['record_id'], 'fingerprint': fingerprint, 'existing': True}
-            self.store.execute('INSERT INTO xixi_raw_messages VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (record_id, request_id, payload['id'], payload['direction'], payload['conversationId'], payload['sentAt'], payload['receivedAt'], frozen, fingerprint, self.clock()))
+            columns = 'record_id,request_id,object_id,direction,conversation,sent_at,received_at,payload,fingerprint,created'
+            values = (record_id, request_id, payload['id'], payload['direction'], payload['conversationId'],
+                      payload['sentAt'], payload['receivedAt'], frozen, fingerprint, self.clock())
+            if getattr(self, 'indexed_time', False):
+                columns += ',sent_epoch'
+                values += (parse_timestamp(payload['sentAt']),)
+            self.store.execute(f"INSERT INTO xixi_raw_messages({columns}) VALUES({','.join('?' for _ in values)})", values)
         return {'recordId': record_id, 'fingerprint': fingerprint, 'existing': False}
 
     def append_receipt(self, record_id, receipt, request_id):

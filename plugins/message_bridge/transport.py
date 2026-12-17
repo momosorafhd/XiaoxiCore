@@ -111,7 +111,7 @@ class ReverseTransport:
                 self.connected.clear()
                 for future, _ in pending.values():
                     if not future.done():
-                        future.set_exception(disconnected())
+                        future.set_exception(PlatformError("onebot_receipt_lost", "已尝试发送，断线前未收到回执", 502))
                 while not self.commands.empty():
                     future = self.commands.get_nowait()[0]
                     if future.set_running_or_notify_cancel():

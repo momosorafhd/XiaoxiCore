@@ -8,8 +8,7 @@ import {definitions} from '../src/tool-definitions.mjs';
 import {createBridgeServer} from '../src/server.mjs';
 import {inject as hostInject,loadNativePromptRenderCapabilities} from '../src/existing-dsh-plugin.mjs';
 import {readFileSync} from 'node:fs';
-// Synthetic host for protocol tests. Real hosts supply this factory.
-const createUserMessage = message => ({role:'user', ...message});
+import {createUserMessage} from '@deepseek-ai/dsh-llm';
 
 function fakeHost(){
   const agents=new Map(),listeners=new Set(),createdListeners=new Set(),history=new Map(),otherListeners=new Map();
@@ -50,7 +49,7 @@ function fakeHost(){
 async function fixture(t,options={}){
   const root=await mkdtemp(join(tmpdir(),'xixi-existing-'));const host=fakeHost();
   const b=await ExistingDshBridge.open(host.ctx,{root,defineTool:v=>v,createUserMessage,acquireLease:async root=>({root,release:async()=>{}}),callback:async body=>{host.calls.callbacks.push(body);return {ok:true,data:{status:'accepted'}};},...options});
-  t.after(async()=>{if(!b.closing)await b.close();await rm(root,{recursive:true,force:true});});return {b,root,...host};
+  t.after(async()=>{if(!b.closing)await b.close();await rm(root,{recursive:true,force:true,maxRetries:3});});return {b,root,...host};
 }
 const config=(id='daily')=>({id,kind:'daily',model:'chosen-model',libraryMode:'external',toolScopes:['send_message','task_create','library_search'],promptSections:[{id:'role',placement:'system',version:1,text:'role literal {{x}}'},{id:'start',placement:'start',version:1,text:'initial summary'}]});
 const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
@@ -235,7 +234,7 @@ test('accepted or unknown send suppresses duplicate final reply',async t=>{const
 test('failed DSH turn is never reported completed',async t=>{const f=await fixture(t);const s=await f.b.session(config());await f.b.deliver('daily',{inputId:'m',text:'hello'});f.finish(s.remoteSessionId,'partial',{kind:'error',error:{message:'fixture failure'}});await tick();assert.equal((await f.b.input('daily','m')).status,'failed');});
 test('daily cancellation preserves inbox as requested and does not stop host',async t=>{const f=await fixture(t);const s=await f.b.session(config());await f.b.deliver('daily',{inputId:'m',text:'hello'});await f.b.cancel('daily',{keepInbox:true});assert.deepEqual(f.agents.get(s.remoteSessionId).cancelOptions,{keepInbox:true});assert.equal(f.b.closing,undefined);});
 test('native usage uses current surface and calls Core event independently',async t=>{const events=[];const f=await fixture(t,{eventCallback:async e=>events.push(e)});const s=await f.b.session(config());f.emit(f.agents.get(s.remoteSessionId),'request/context',{contextWindow:8192});await tick();assert.ok(events.some(e=>e.type==='usage'&&e.sessionId==='daily'&&e.usage.contextWindow===8192));});
-test('new Library schema requires query and categories and declares separate raw-chat/SQL tools',()=>{assert.equal(definitions.memory_search.parameters.categories.required,true);assert.equal(definitions.library_search.parameters.categories.required,true);assert.ok(definitions.library_chat_history);assert.ok(definitions.library_sql);assert.ok(definitions.library_record.parameters.summary);});
+test('new Library schema allows facts and optional categories and declares separate raw-chat/SQL tools',()=>{assert.equal(definitions.memory_search.parameters.categories.required,true);assert.equal(definitions.library_search.parameters.categories.required,undefined);assert.ok(definitions.library_search.parameters.categories.items.enum.includes("事实与经历"));assert.ok(definitions.library_chat_history);assert.ok(definitions.library_sql);assert.ok(definitions.library_record.parameters.summary);});
 test('HTTP existing-host health requires machine authentication and cannot claim online verified',async t=>{const f=await fixture(t);const server=createBridgeServer(f.b,{token:'a'.repeat(30)});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));const url=`http://127.0.0.1:${server.address().port}/health`;assert.equal((await fetch(url)).status,401);const body=await (await fetch(url,{headers:{Authorization:'Bearer '+'a'.repeat(30)}})).json();assert.equal(body.connectionMode,'existing-dsh');assert.equal(body.onlineVerified,false);assert.equal(body.modelConnection.credentialSource,'existing-dsh-owned');});
 
 test('host agent/created binds Core tool scopes before any resumed work is released',async t=>{const f=await fixture(t);const s=await f.b.session(config());const a=f.agents.get(s.remoteSessionId);assert.equal(a.system.complete,true);assert.ok(f.calls.toolsByAgent.get(s.remoteSessionId).has('task_create'));assert.equal(f.calls.selectGlobal,0);});
@@ -309,7 +308,7 @@ test('safe prompt-policy capability endpoint is authenticated, source-derived an
  assert.equal((await f.b.health()).architecture.promptPolicy,'versioned-legacy-or-native-per-mode');
 });
 test('native render capability loader resolves seven actual module exports and cannot be set by user policy',async t=>{
- const root=await mkdtemp(join(tmpdir(),'xixi-native-api-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const root=await mkdtemp(join(tmpdir(),'xixi-native-api-'));t.after(()=>rm(root,{recursive:true,force:true,maxRetries:3}));
  const names=['@deepseek-ai/dsh-time-context','@deepseek-ai/dsh-agent-instructions','@deepseek-ai/dsh-plan-mode','@deepseek-ai/dsh-agent-loop','@deepseek-ai/dsh-agent','@deepseek-ai/dsh-working-directory','@deepseek-ai/dsh-session-title-first-prompt-llm'],files=new Map();
  for(const [index,name] of names.entries()){const path=join(root,index+'.mjs');await writeFile(path,index===0?'export const NATIVE_PROMPT_RENDER_API=1;':index===1?'export const NATIVE_PROMPT_RENDER_API=2;':index===6?'export const NATIVE_AUX_PROMPT_RENDER_API=1;':'export const unrelated=true;');files.set(name,path);}
  const seen=[];const flags=await loadNativePromptRenderCapabilities({resolve(name){seen.push(name);assert.ok(files.has(name));return files.get(name);}});
@@ -380,4 +379,49 @@ test('authenticated delivery and steering accept a 3 MiB attachment',async t=>{
  assert.equal((await steered.json()).status,'accepted');
  const pending=f.agents.get(daily.remoteSessionId).inbox.nextStep.shift();
  assert.equal(pending.content[1].type,'image');
+});
+
+test('dream tools report the active scope and reject feedback, review stays silent',async t=>{
+  const f=await fixture(t);
+  const dream=await f.b.session({...config('dream'),kind:'dream',platformLibraryTools:true,toolScopes:[]});
+  await assert.rejects(f.b.deliver(dream.id,{inputId:'bad-feedback',text:'test',libraryTools:['library_feedback']}),/INVALID_PLATFORM_LIBRARY_TOOLS/);
+  const assistantTools=['system_inspect','dream_read_dialogue','task_result_read','task_artifact_read'];
+  await f.b.deliver(dream.id,{inputId:'dream-read',text:'test',assistantTools,libraryTools:['library_list','library_read','library_search']});
+  const tools=f.calls.toolsByAgent.get(dream.remoteSessionId);
+  const result=await tools.get('system_inspect').execute({},{callId:'inspect'});
+  assert.ok(result.data.platformTools.includes('task_result_read'));
+  assert.ok(!result.data.platformTools.includes('library_feedback'));
+  assert.equal(f.calls.callbacks.length,0);
+  const daily=await f.b.session({...config(),platformLibraryTools:true,toolScopes:[]});
+  await f.b.deliver(daily.id,{inputId:'review',text:'test',assistantTools:['system_inspect'],libraryTools:['library_feedback']});
+  const review=f.calls.toolsByAgent.get(daily.remoteSessionId);
+  assert.ok(review.has('library_feedback'));
+  for(const key of ['send_message','send_file','send_image','ask_think','wakeup_schedule'])assert.ok(!review.has(key));
+});
+
+for(const status of ['sent','unknown','failed'])test('platform work keeps conclusion after file '+status,async t=>{
+  const f=await fixture(t,{callback:async()=>({ok:status==='sent',data:{status}})});
+  const s=await f.b.session({id:'worker',kind:'work',platformLibraryTools:true,toolScopes:[]});
+  await f.b.deliver(s.id,{inputId:'job',text:'run',assistantTools:['send_file']});
+  await f.calls.toolsByAgent.get(s.remoteSessionId).get('send_file').execute({paths:['x']},{callId:'c'});
+  f.finish(s.remoteSessionId,'complete conclusion');await tick();
+  assert.equal((await f.b.input(s.id,'job')).text,'complete conclusion');
+});
+for(const evidence of ['ended','inbox','none'])test('delivery checks old input '+evidence,async t=>{
+  const f=await fixture(t),s=await f.b.session(config());
+  await f.b.deliver(s.id,{inputId:'old',text:'first'});
+  const records=f.history.get(s.remoteSessionId);
+  if(evidence==='ended'){
+    f.finish(s.remoteSessionId,'retained');await tick();
+    f.b.store.set('input','old',{...f.b.store.get('input','old'),status:'unknown',text:''});
+    await f.b.deliver(s.id,{inputId:'next',text:'next'});
+    assert.equal((await f.b.input(s.id,'old')).text,'retained');
+  }else{
+    records.splice(evidence==='none'?0:records.findIndex(r=>r.event.type==='user/message'));
+    const before=f.b.store.get('input','old');
+    f.b.getAgent=()=>assert.fail('must not activate');
+    await assert.rejects(f.b.deliver(s.id,{inputId:'next',text:'next'}),/SESSION_HAS_UNSETTLED_INPUT daily old/);
+    assert.deepEqual(f.b.store.get('input','old'),before);
+    assert.equal(f.calls.prompt,1);
+  }
 });

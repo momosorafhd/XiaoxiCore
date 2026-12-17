@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 from xixi_core.platform.errors import PlatformError
-from xixi_core.injections import THINK_CONTACT_GUIDANCE, THINK_INSTRUCTIONS, WORK_INSTRUCTIONS
+from xixi_core.injections import THINK_INSTRUCTIONS, WORK_INSTRUCTIONS
 from xixi_core.runtime import BridgeRuntime, MockRuntime
 
 from .policy import PromptPolicy
@@ -99,13 +99,15 @@ def _extract_images(rows, limit=4, max_bytes=10 * 1024 * 1024):
 
 OPERATIONS = {
     "library_search": "search",
+    "library_list": "list",
+    "library_feedback": "feedback",
     "library_read": "get",
     "library_record": "record",
     "library_revise": "revise",
     "library_mark_delete": "mark_delete",
     "library_cancel_delete": "cancel_delete",
 }
-LIBRARY_WRITE_TOOLS = {"library_record", "library_revise", "library_mark_delete", "library_cancel_delete"}
+LIBRARY_WRITE_TOOLS = {"library_feedback", "library_record", "library_revise", "library_mark_delete", "library_cancel_delete"}
 TASK_READ_TOOLS = ("task_status", "task_result_read", "task_artifact_read")
 EMERGENCY_TOOL = "notify_emergency"
 MEDIA_TOOLS = ("send_image", "send_file")
@@ -114,9 +116,10 @@ AUTONOMY_TOOLS = ("wakeup_schedule", "wakeup_list", "wakeup_cancel")
 TASK_DAILY_TOOLS = ("send_message", *MEDIA_TOOLS, "ask_think", EMERGENCY_TOOL, *AUTONOMY_TOOLS)
 TASK_THINK_TOOLS = ("send_message", *MEDIA_TOOLS, "message_daily", "task_create", "task_cancel", "task_list",
                     "session_list", "session_read", *TASK_READ_TOOLS, EMERGENCY_TOOL, *AUTONOMY_TOOLS)
-DREAM_TOOLS = ("dream_read_dialogue",)
+DREAM_TOOLS = ("dream_read_dialogue", "task_result_read", "task_artifact_read")
+PRIVATE_TOOLS = ("system_inspect",)
 TASK_WORK_TOOLS = (*TASK_READ_TOOLS, "task_artifact_write", *MEDIA_TOOLS, EMERGENCY_TOOL)
-KINDS = {"chat", "startup_unread", "handoff", "dream", "think"}
+KINDS = {"review", "chat", "startup_unread", "handoff", "dream", "think"}
 SESSION_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,180}$")
 
 
@@ -132,10 +135,10 @@ class DshService:
         self.policy = PromptPolicy(context.data_dir / "prompt-policy.json", self.capabilities)
         self.last_attachment_warning = None
 
-    def _request(self, path, body=None):
+    def _request(self, path, body=None, *, budget=None):
         try:
             timeout = min(60, self.timeout) if path.endswith(("/deliver", "/steer")) else 20 if path.endswith("/cancel") else 2
-            return self.runtime.request(path, body, timeout=timeout)
+            return self.runtime.request(path, body, timeout=min(timeout, budget) if budget is not None else timeout)
         except HTTPError as exc:
             with exc:
                 try:
@@ -145,7 +148,9 @@ class DshService:
             if isinstance(error, dict):
                 code = error.get("code")
                 detail = error.get("message", "")
-                if code == "BRIDGE_ERROR" and re.fullmatch(r"[A-Z0-9_]+", str(detail)):
+                if code == "BRIDGE_ERROR" and re.fullmatch(r"SESSION_HAS_UNSETTLED_INPUT [A-Za-z0-9_.:-]+ [A-Za-z0-9_.:-]+", str(detail)):
+                    code = detail
+                elif code == "BRIDGE_ERROR" and re.fullmatch(r"[A-Z0-9_]+", str(detail)):
                     code = detail
             else:
                 code = error
@@ -155,6 +160,23 @@ class DshService:
 
     def health(self):
         return self.runtime.health() if self.mode == "mock" else self._request("/health")
+
+    def startup_health(self, seconds=15):
+        if self.mode == "mock":
+            return self.health()
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                return self._request("/health", budget=max(.001, deadline - time.monotonic()))
+            except PlatformError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, URLError):
+                    cause = cause.reason
+                remaining = deadline - time.monotonic()
+                if (exc.code != "dsh_unreachable" or not isinstance(cause, (ConnectionError, TimeoutError))
+                        or remaining <= .5):
+                    raise
+                time.sleep(.5)
 
     def capabilities(self):
         if self.mode == "mock":
@@ -221,6 +243,8 @@ class DshService:
             minimal = specification["promptPolicy"]["minimal"]
             if preset == "minimal" and minimal["mode"] == "inherit" and any(s["placement"] == "system" for s in sections):
                 raise PlatformError("minimal_persona_conflict", "角色卡包含系统提示。请在原生提示页将精简模式设为覆盖，或在模型设置选择标准模式。", 409)
+            if not self._optional_service("library"):
+                sections = [s for s in sections if s["id"] != "daily.library"]
             specification["promptSections"] = sections
         elif kind == "think":
             specification["promptSections"] = [
@@ -258,10 +282,12 @@ class DshService:
         self._create_session(specification)
         self._check_cancel(cancel_event)
         presentation = "\n\n".join(part for part in (frozen["text"], self._library_notice("work")) if part)
-        return self._deliver_turn(specification["id"], {
+        tools = self._assistant_tools("work")
+        result = self._deliver_turn(specification["id"], {
             "inputId": "input-" + specification["id"], "text": frozen["text"], "presentationText": presentation,
-            "libraryTools": self._library_tools("work"), "assistantTools": self._assistant_tools("work"),
+            "libraryTools": self._library_tools("work"), "assistantTools": tools,
         }, cancel_event, timed=False)
+        return result
 
     def remind_work(self, session, notice_id, text):
         if self.mode != "mock":
@@ -281,7 +307,9 @@ class DshService:
         if kind == "work":
             return list(TASK_WORK_TOOLS)
         if kind == "dream":
-            return list(DREAM_TOOLS)
+            return list(DREAM_TOOLS) + list(PRIVATE_TOOLS)
+        if kind == "review":
+            return list(PRIVATE_TOOLS)
         if kind == "think":
             tools = TASK_THINK_TOOLS
         elif kind in {"chat", "startup_unread"}:
@@ -289,7 +317,7 @@ class DshService:
         else:
             return []
         autonomy = self._optional_service("autonomy") is not None
-        return [tool for tool in tools if autonomy or tool not in AUTONOMY_TOOLS]
+        return [tool for tool in tools if autonomy or tool not in AUTONOMY_TOOLS] + list(PRIVATE_TOOLS)
 
     @staticmethod
     def _check_cancel(cancel_event, *, before_submit=False):
@@ -311,7 +339,7 @@ class DshService:
             self.context.services.get("library")
         except PlatformError:
             return []
-        return [tool for tool in OPERATIONS if kind in {"chat", "startup_unread", "think"} or tool not in LIBRARY_WRITE_TOOLS]
+        return [tool for tool in OPERATIONS if kind in {"review", "chat", "startup_unread", "think"} or tool not in LIBRARY_WRITE_TOOLS]
 
     @staticmethod
     def _internal_presentation(row):
@@ -344,19 +372,21 @@ class DshService:
         envelope = self._turn_envelope(state, messages, kind, prompt, delivery_context)
         self._check_cancel(cancel_event, before_submit=True)
         result = self._deliver_turn(session, envelope, cancel_event, timed=kind != "think",
-                                    interrupt_admission=kind in {"chat", "startup_unread"},
+                                    interrupt_admission=kind in {"chat", "startup_unread", "review"},
                                     on_running=(lambda: steer_pending(
                                         lambda rows, context: self._steer(session, envelope["inputId"], state, rows, context)
                                     )) if steer_pending else None)
         if self.mode == "mock" and kind == "handoff":
             return "[mock 演示] 会话交接摘要"
         if self.mode == "mock" and kind == "dream":
-            self.context.services.get("assistant").read_dream_dialogue(session, 0, 0)
+            page = {"offset": 0, "charOffset": 0}
+            while page:
+                page = self.context.services.get("assistant").read_dream_dialogue(session, page["offset"], page["charOffset"])["next"]
             return json.dumps({"memories": [], "diary": {"title": "mock 日记", "body": result},
                                "handoff": "模拟做梦交接"}, ensure_ascii=False)
         return result
 
-    def _turn_envelope(self, state, messages, kind, prompt, delivery_context):
+    def _turn_envelope(self, state, messages, kind, prompt, delivery_context, *, steer_ticket=None):
         rows = [{key: message[key] for key in ("id", "channel", "peer", "time", "text", "attachments", "receivedAt", "replyTo", "source", "event", "sender")
                  if key in message} for message in messages]
         raw_text = "\n".join(row["text"] for row in rows)
@@ -386,9 +416,12 @@ class DshService:
         if kind == "think":
             has_autonomy_event = any(row.get("event", {}).get("eventType") in {"idle_tick", "wakeup"} for row in rows)
             presentation = "\n\n".join(part for part in (
-                THINK_CONTACT_GUIDANCE, presentation if has_autonomy_event else "",
+                presentation if has_autonomy_event else "",
                 *(self._internal_presentation(row) for row in rows),
                 self._library_notice("think"),
+                "【思考对话职责提醒】\n"
+                "此对话负责统筹、决策、分工和验收。需要考虑系统整体的响应能力，简单任务可以自主完成，"
+                "复杂任务或独立任务请积极分工给子代理或通过 task_create 转交给工作对话。",
             ) if part)
         if kind in {"chat", "startup_unread"}:
             internal = (self._internal_presentation(row) for row in rows if row.get("event", {}).get("eventType") == "internal")
@@ -396,11 +429,30 @@ class DshService:
                 think_outbound, presentation, *internal, recovery, self._library_notice("daily"),
             ) if part)
         owner = next((row for row in reversed(rows) if row.get("source", "owner") == "owner"), None)
+        recall_session = f"{state.get('id')}:{state.get('generation', 0)}"
+        if kind == "review":
+            library = self._optional_service("library")
+            refs = library.review_references(recall_session) if library and state.get("id") else ""
+            presentation = "\n\n".join(filter(None, (prompt, refs, self._library_notice("daily"))))
+        if owner and kind in {"chat", "startup_unread"} and session_kind == "daily" and state.get("id"):
+            try:
+                library = self._optional_service("library")
+                if library:
+                    query = "\n".join(r["text"] for r in rows if r.get("source", "owner") == "owner")
+                    memory = library.recall(query, recall_session, owner["id"], **({"pending": steer_ticket} if steer_ticket else {}))
+                    if memory:
+                        presentation += "\n\n" + memory
+            except Exception:
+                # Memory is best effort. Never replay or block the owner's message.
+                pass
         images, missing = _extract_images(rows) if kind in {"chat", "startup_unread"} else ([], [])
         if missing:
             warning = "第 " + "、".join(missing[:20]) + " 张等共 " + str(len(missing)) + " 张图片未送达。请告知主人，继续处理可读内容。"
             self._warn_attachment(warning)
             presentation += "\n\n" + warning
+        if owner and kind in {"chat", "startup_unread"} and persona and "send_message" not in rendered:
+            presentation += ("\n\n【系统】回复主人须用 send_message，直接输出主人看不到。无需打扰时可静默。"
+                             "闲聊简短自然，别写成技术报告。严肃话题、深入讨论和汇报可按需展开。")
         envelope = {"inputId": delivery_id or "input-" + uuid4().hex, "text": raw_text, "presentationText": presentation,
                     "libraryTools": self._library_tools(kind), **({"images": images} if images else {})}
         assistant_tools = self._assistant_tools(kind, owner)
@@ -418,7 +470,8 @@ class DshService:
         return envelope
 
     def _steer(self, session, parent_input, state, rows, context):
-        envelope = self._turn_envelope(state, rows, "chat", "", context)
+        ticket = uuid4().hex
+        envelope = self._turn_envelope(state, rows, "chat", "", context, steer_ticket=ticket)
         for key in ("assistantTools", "libraryTools"):
             envelope.pop(key, None)
         path = f"/sessions/{session}/steer"
@@ -429,7 +482,15 @@ class DshService:
         warning = result.get("attachmentWarning")
         if warning:
             self._warn_attachment(warning)
-        return result.get("status", "unknown")
+        status = result.get("status", "unknown")
+        try:
+            library = self._optional_service("library")
+            if library:
+                library.settle_steer(ticket, status == "accepted")
+        except Exception:
+            # Failure to update recall metadata must not change delivery status.
+            pass
+        return status
 
     def _deliver_turn(self, session, envelope, cancel_event, *, timed=True, interrupt_admission=False, on_running=None):
         if self.mode == "mock":
@@ -517,7 +578,7 @@ class DshService:
             raise PlatformError("dsh_tool_invalid", "DSH 工具请求格式无效")
         tool, args, request_id = (request.get(key) for key in ("tool", "args", "requestId"))
         if (not isinstance(tool, str) or tool not in OPERATIONS and not any(
-                tool in tools for tools in (TASK_DAILY_TOOLS, TASK_WORK_TOOLS, TASK_THINK_TOOLS, DREAM_TOOLS))
+                tool in tools for tools in (TASK_DAILY_TOOLS, TASK_WORK_TOOLS, TASK_THINK_TOOLS, DREAM_TOOLS, PRIVATE_TOOLS))
                 or not isinstance(args, dict)
                 or not isinstance(request_id, str) or not 1 <= len(request_id) <= 300):
             raise PlatformError("dsh_tool_invalid", "DSH 工具名称或参数无效")
@@ -542,7 +603,13 @@ class DshService:
                     arguments = {"id": item_id, "expectedVersion": expected_version, "changes": changes}
                 elif tool == "library_record":
                     arguments.pop("requestId", None)
-                value = library.dispatch(OPERATIONS[tool], arguments, request_id)
+                if tool == "library_list":
+                    dream = request["sessionKind"] == "dream"
+                    if dream:
+                        self.context.services.get("assistant").require_dream(request["sessionId"])
+                    value = library.directory(arguments, dream=dream)
+                else:
+                    value = library.dispatch(OPERATIONS[tool], arguments, request_id)
             else:
                 value = self._handle_task_tool(tool, args, request, request_id)
         except (PlatformError, ValueError) as exc:
@@ -616,12 +683,23 @@ class DshService:
         if tool == "task_status":
             return assistant.task_status(args["taskId"])
         if tool == "task_result_read":
+            if kind == "dream":
+                if not isinstance(args.get("taskId"), str):
+                    raise ValueError("需要本批任务编号")
+                assistant.require_dream(request["sessionId"], args["taskId"])
             paging = {key: args[key] for key in ("offset", "limit") if key in args}
             if "artifactOffset" in args:
                 paging["artifact_offset"] = args["artifactOffset"]
+            if kind == "dream":
+                paging.setdefault("artifact_offset", 0)
+                result = assistant.read_task_result(args["taskId"], **paging)
+                assistant.allow_dream_evidence(request["sessionId"], result)
+                return result
             return assistant.read_task_result(args["taskId"], **paging)
         if tool == "task_artifact_write":
             return assistant.write_task_artifact(request["sessionId"], args, request_id)
+        if kind == "dream":
+            assistant.require_dream(request["sessionId"], evidence=args.get("artifactRef", ""))
         return assistant.read_task_artifact(args)
 
 
@@ -664,7 +742,7 @@ class Plugin:
             context.add_cleanup(runtime.db.close)
         service = DshService(runtime, mode, token, context, settings.get("timeoutSeconds", 300),
                              settings.get("agentPreset", "standard"))
-        health = service.health()
+        health = service.startup_health()
         if mode == "dsh" and health.get("connectionMode") != "existing-dsh":
             raise ValueError("指定地址未提供现有 DSH 桥")
         self._status = {"mode": mode, "agentPreset": service.agent_preset, "dshVersion": health.get("dshVersion"),

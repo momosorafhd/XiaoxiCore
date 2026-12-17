@@ -41,10 +41,13 @@
       $('assistant-error').textContent = error;
       $('assistant-error').hidden = !error;
       const recovery = state.startup_unread || {};
-      const labels = {pulling:'正在查询历史', empty:'没有待补收消息', queued:'已按编号去重并入队', failed:'补收失败', cancelled:'已中断', first_start:'首次启动，无停机记录'};
+      const labels = {partial:'补收部分完成，已取得的消息已按编号核对', pulling:'正在查询历史', empty:'没有待补收消息', queued:'已按编号去重并入队', failed:'补收失败', cancelled:'已中断', first_start:'首次启动，无停机记录'};
       const phase = recovery.status || recovery.state;
       $('recovery-status').textContent = [labels[phase] || phase || '尚无补收记录',
         state.pending_windows ? '待核对窗口 ' + state.pending_windows + ' 个，可逐个重新补收' : '', recovery.window?.reconnect ? '连接中断' : '', recovery.count ? recovery.count + ' 条' : '', !recovery.window?.reconnect && recovery.window?.estimated ? '异常停机时间为估计值' : '', describe(recovery.error)].filter(Boolean).join('　·　');
+      for (const gap of state.history_gaps || []) {
+        $('recovery-status').textContent += '　·　尾号 ' + gap.accounts[0].slice(-4) + ' 历史覆盖不足，已保留供手动核对：' + date(gap.stopped_at) + ' 至 ' + date(gap.started_at);
+      }
       if(state.retry_window){
         const w=state.retry_window;
         const who=w.accounts?.map(x=>'尾号 '+x.slice(-4)).join('、') || '已绑定账号';
@@ -84,12 +87,18 @@
   }
   actions.forEach(control => control.onclick = async () => {
     if (busy) return;
+    const body = {};
+    if (control.dataset.action === 'handoff') {
+      const note = window.prompt('给当前对话留言，指导本次换聊总结（选填）\n留空确认直接换聊，取消则不换聊。');
+      if (note === null) return;
+      if (note.trim()) body.note = note.trim();
+    }
     busy = true;
     actionError = '';
     actionNotice = '';
     actions.forEach(item => item.disabled = true);
     try {
-      await api(base + control.dataset.action, 'POST', {});
+      await api(base + control.dataset.action, 'POST', body);
       actionNotice = doneNotes[control.dataset.action] || '操作已提交。';
     }
     catch (error) { actionError = error.message; }

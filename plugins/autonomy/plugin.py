@@ -151,7 +151,8 @@ class Plugin:
                          if stamp is not None), default=None)
         last_dream = snapshot.get("last_dream_at")
         paused = self._store.get("paused", False)
-        sleeping = last_dream is not None and (contact is None or last_dream > contact)
+        sleeping = (last_dream is not None and not snapshot.get("owner_waiting_at_wake")
+                    and (contact is None or last_dream > contact))
         next_at = None
         if (self._config["idleEnabled"] and not paused and not sleeping and contact is not None
                 and count < MAX_IDLE_TICKS and now < contact + IDLE_WINDOW_SECONDS):
@@ -164,6 +165,12 @@ class Plugin:
                 "lastIdleTickAt": last_idle, "nextIdleAt": next_at, "idleCount": count,
                 "hasOrigin": bool(snapshot.get("last_owner_origin")),
                 "pendingWakeups": self._store.pending_count(), "wakeupMaxPending": self._config["wakeupMaxPending"]}
+
+    def review_window(self):
+        # No cross-plugin lock while assistant holds its scheduling condition.
+        if self._config["idleEnabled"]:
+            first = self._config["firstIdleSeconds"]
+            return first, first + 2*self._config["checkIntervalSeconds"]
 
     def _deliver_idle(self, assistant, now, *, manual=False):
         snapshot = assistant.activity_snapshot()

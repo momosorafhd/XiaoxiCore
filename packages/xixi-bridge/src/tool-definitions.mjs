@@ -1,18 +1,20 @@
 // Pure tool contracts shared with the existing DSH host plugin. No model/runtime imports.
 const str = (description) => ({ type: "string", required: true, description });
 export const PLATFORM_AUTONOMY_TOOLS = ["wakeup_schedule", "wakeup_list", "wakeup_cancel"];
-export const PLATFORM_DIALOGUE_TOOLS = new Set(["ask_think", "message_daily", "session_list", "session_read", "task_list", ...PLATFORM_AUTONOMY_TOOLS]);
+export const PLATFORM_DIALOGUE_TOOLS = new Set(["library_feedback", "system_inspect", "ask_think", "message_daily", "session_list", "session_read", "task_list", ...PLATFORM_AUTONOMY_TOOLS]);
 export const definitions = {
-  library_record: {description:"Save important content via the unified Library writer. Materials require an explicit summary; other categories do not.",parameters:{category:str("One of 事实与经历/认识与判断/兴趣/黑话与名词解释/资料"),body:str("Full content"),title:{type:"string"},summary:{type:"string"},tags:{type:"array",items:{type:"string"}},aliases:{type:"array",items:{type:"string"}},needsReview:{type:"boolean"},sourceRefs:{type:"array",items:{type:"string"}},requestId:{type:"string"}}},
-  library_revise: {description:"Revise an item using its exact version, keeping keyword and vector indexes in sync.",parameters:{itemId:str("Item ID"),expectedVersion:{type:"integer",required:true},body:{type:"string"},title:{type:"string"},category:{type:"string"},summary:{type:"string"},summaryUnchanged:{type:"boolean"},tags:{type:"array",items:{type:"string"}},aliases:{type:"array",items:{type:"string"}},needsReview:{type:"boolean"}}},
-  library_search: {description:"Explicit hybrid keyword/vector search in one or more regular categories. Materials return title/summary; full body requires get.",parameters:{query:str("Query"),categories:{type:"array",required:true,items:{type:"string",enum:["认识与判断","兴趣","黑话与名词解释","资料"]}},limit:{type:"integer"},offset:{type:"integer"},tags:{type:"array",items:{type:"string"}}}},
-  library_list: {description:"Browse one Library category without automatic cross-category expansion.",parameters:{category:str("Category"),limit:{type:"integer"},offset:{type:"integer"},tags:{type:"array",items:{type:"string"}}}},
+  system_inspect: {description:"查看本轮实际开放的 Core 工具和检索范围。",parameters:{}},
+  library_feedback: {description:"可选，非必要不用。确实帮我理解、决定或避免打扰用 useful，仍对但想少浮现用 less，normal 撤销少提。看到、点开、复述不算有用。",parameters:{itemId:str("记忆编号"),action:{type:"string",required:true,enum:["useful","less","normal"]}}},
+  library_record: {description:"Save important content via the unified Library writer. Materials require an explicit summary; other categories do not.",parameters:{category:str("One of 事实与经历/认识与判断/兴趣/黑话与名词解释/资料"),body:str("Full content"),title:{type:"string"},summary:{type:"string"},tags:{type:"array",items:{type:"string"}},aliases:{type:"array",items:{type:"string"}},starred:{type:"boolean"},eventTime:{type:"string",description:"已知发生时间，带时区 ISO 格式，未知省略"},needsReview:{type:"boolean"},sourceRefs:{type:"array",items:{type:"string"}},requestId:{type:"string"}}},
+  library_revise: {description:"Revise an item using its exact version, keeping keyword and vector indexes in sync.",parameters:{itemId:str("Item ID"),expectedVersion:{type:"integer",required:true},body:{type:"string"},title:{type:"string"},category:{type:"string"},summary:{type:"string"},summaryUnchanged:{type:"boolean"},status:{type:"string",enum:["active","inactive"]},tags:{type:"array",items:{type:"string"}},aliases:{type:"array",items:{type:"string"}},starred:{type:"boolean"},eventTime:{type:"string",description:"已知发生时间，带时区 ISO 格式，未知省略"},needsReview:{type:"boolean"}}},
+  library_search: {description:"主动查询五类记忆，默认全部。资料正文用 library_read。",parameters:{query:str("Query"),categories:{type:"array",items:{type:"string",enum:["事实与经历","认识与判断","兴趣","黑话与名词解释","资料"]}},limit:{type:"integer"},offset:{type:"integer"},tags:{type:"array",items:{type:"string"}}}},
+  library_list: {description:"分页浏览目录，做梦不带筛选时自动续看。",parameters:{category:{type:"string"},status:{type:"string",enum:["active","inactive"]},needsReview:{type:"boolean"},limit:{type:"integer"},offset:{type:"integer"},tags:{type:"array",items:{type:"string"}}}},
   library_get: {description:"Read a Library item by stable ID, with optional bounded page.",parameters:{itemId:str("Item ID"),offset:{type:"integer"},limit:{type:"integer"},version:{type:"integer"}}},
   library_glossary: {description:"Look up jargon or aliases explicitly.",parameters:{query:{type:"string"},keywords:{type:"array",items:{type:"string"}},limit:{type:"integer"},offset:{type:"integer"}}},
   library_diary: {description:"Read independent diary records by date or ID; diaries do not participate in ordinary search.",parameters:{date:{type:"string"},id:{type:"string"},from:{type:"string"},to:{type:"string"},limit:{type:"integer"},offset:{type:"integer"}}},
   library_sources: {description:"Expand provenance into original chat or material references.",parameters:{itemId:{type:"string"},sourceRef:{type:"string"},limit:{type:"integer"},offset:{type:"integer"}}},
   dream_read_dialogue: {
-    description: "Read archived dialogue from this dream's fixed date and range. Start with offset 0, then pass next as the arguments for later pages. Use only returned record IDs as references.",
+    description: "Read archived dialogue from this dream's fixed range across dates. Start with offset 0, then pass next as the arguments for later pages. Use only returned record IDs as references.",
     parameters: { offset: { type: "integer" }, charOffset: { type: "integer" } }
   },
   library_chat_history: {description:"Read original chat in time order with references expanded and natural text assembled. No SQL required.",parameters:{date:{type:"string"},from:{type:"string"},to:{type:"string"},sessionId:{type:"string"},messageId:{type:"string"},before:{type:"integer"},after:{type:"integer"},limit:{type:"integer"},offset:{type:"integer"},cursor:{type:"string"},maxChars:{type:"integer"}}},
@@ -82,14 +84,14 @@ export const definitions = {
   },
   send_image: {
     description:
-      "向主人 QQ 私聊发送一张本地图片（聊天内直接预览）。仅允许白名单目录（默认工作区 scratch/ 和 projects/）内的 png/jpg/jpeg/webp/gif 普通文件，单张不超过 20MB，拒绝符号链接和敏感文件。若返回 unknown 请勿重复发送。",
+      "向主人 QQ 私聊发送一张本地图片（聊天内直接预览）。仅允许白名单目录（实例工作区允许的目录，如 scratch/ 和 projects/）内的 png/jpg/jpeg/webp/gif 普通文件，单张不超过 20MB，拒绝符号链接和敏感文件。若返回 unknown 请勿重复发送。",
     parameters: {
       path: str("本地图片路径（绝对路径，或相对于工作区 dsh-clean 的相对路径）"),
     },
   },
   send_file: {
     description:
-      "向主人 QQ 私聊发送本地文件。单文件直接发送，多文件自动打包为一个 zip 发送。仅允许白名单目录（默认工作区 scratch/ 和 projects/）内的普通文件，合计不超过 100MB，拒绝符号链接、凭据与数据库文件。若返回 unknown 请勿重复发送。",
+      "向主人 QQ 私聊发送本地文件。单文件直接发送，多文件自动打包为一个 zip 发送。仅允许白名单目录（实例工作区允许的目录，如 scratch/ 和 projects/）内的普通文件，合计不超过 100MB，拒绝符号链接、凭据与数据库文件。若返回 unknown 请勿重复发送。",
     parameters: {
       paths: {
         type: "array",

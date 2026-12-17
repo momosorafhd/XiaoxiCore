@@ -2,6 +2,7 @@
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 import uuid
@@ -133,25 +134,36 @@ def resolve_allowed_file(path_str, *, base_dir=DEFAULT_BASE_DIR, allowed_roots=D
     return resolved, size
 
 
+STAGING = "xixi-outbound"
+
+
+def _staging_dir(share_host):
+    root = Path(share_host) / STAGING
+    if not root.is_absolute() or any(p.is_symlink() or p.is_junction() for p in (root, *root.parents)):
+        raise ValueError("发送暂存目录必须是独立的真实目录")
+    return root
+
+
 def prune_staged(share_host, *, max_age_seconds=PRUNE_AGE_SECONDS):
-    root = Path(share_host)
+    root = _staging_dir(share_host)
     if not root.is_dir():
         return
     cutoff = time.time() - max_age_seconds
     for entry in root.iterdir():
         try:
-            if entry.is_file() and entry.stat().st_mtime < cutoff:
+            if (re.fullmatch(r"xixi-[0-9a-f]{32}-.+", entry.name)
+                    and not entry.is_symlink() and entry.is_file() and entry.stat().st_mtime < cutoff):
                 entry.unlink()
         except OSError:
             pass
 
 
 def _stage_copy(source, display_name, share_host):
-    root = Path(share_host)
+    root = _staging_dir(share_host)
     root.mkdir(parents=True, exist_ok=True)
-    prune_staged(root)
+    prune_staged(share_host)
     safe = _safe_filename(display_name)
-    staged_name = f"{uuid.uuid4().hex[:8]}-{safe}"
+    staged_name = f"xixi-{uuid.uuid4().hex}-{safe}"
     tmp_path = root / f".tmp-{uuid.uuid4().hex}"
     final_path = root / staged_name
     try:
@@ -169,26 +181,27 @@ def _stage_copy(source, display_name, share_host):
 
 
 def _stage_zip(files, display_name, share_host, *, max_bytes=MAX_FILE_BYTES):
-    root = Path(share_host)
+    root = _staging_dir(share_host)
     root.mkdir(parents=True, exist_ok=True)
-    prune_staged(root)
+    prune_staged(share_host)
     safe = _safe_filename(display_name)
     if not safe.lower().endswith(".zip"):
         safe = _safe_filename(safe + ".zip")
-    staged_name = f"{uuid.uuid4().hex[:8]}-{safe}"
+    staged_name = f"xixi-{uuid.uuid4().hex}-{safe}"
     tmp_path = root / f".tmp-{uuid.uuid4().hex}.zip"
     final_path = root / staged_name
-    seen_names = {}
+    used, next_number = set(), {}
     try:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for file_path in files:
                 arc = file_path.name
-                key = arc.lower()
-                count = seen_names.get(key, 0) + 1
-                seen_names[key] = count
-                if count > 1:
-                    stem, dot, ext = arc.rpartition(".")
-                    arc = f"{stem}-{count}.{ext}" if dot else f"{arc}-{count}"
+                key = arc.casefold()
+                number = next_number.get(key, 2)
+                while arc.casefold() in used:
+                    arc = f"{file_path.stem}-{number}{file_path.suffix}"
+                    number += 1
+                next_number[key] = number
+                used.add(arc.casefold())
                 zf.write(file_path, arcname=arc)
         size = tmp_path.stat().st_size
         if size > max_bytes:
@@ -229,8 +242,8 @@ def stage_image(validated, *, share_host=DEFAULT_SHARE_HOST, share_container=DEF
         "displayName": validated["displayName"],
         "bytes": validated["bytes"],
         "format": validated["format"],
-        "stagedName": staged.name,
-        "containerFile": f"file://{container_base}/{staged.name}",
+        "stagedName": f"{STAGING}/{staged.name}",
+        "containerFile": f"file://{container_base}/{STAGING}/{staged.name}",
     }
 
 
@@ -288,6 +301,6 @@ def stage_files(validated, *, share_host=DEFAULT_SHARE_HOST, share_container=DEF
         "bytes": size,
         "bundled": validated["bundled"],
         "fileCount": validated["fileCount"],
-        "stagedName": staged.name,
-        "containerPath": f"{container_base}/{staged.name}",
+        "stagedName": f"{STAGING}/{staged.name}",
+        "containerPath": f"{container_base}/{STAGING}/{staged.name}",
     }

@@ -221,6 +221,12 @@ class WorkEvents:
         with self._condition:
             return self._view(self._task(task_id))
 
+    def dream_tasks(self, since, cutoff):
+        with self._condition:
+            rows = self._db.execute("""SELECT id,input,state FROM work
+                WHERE updated>? AND updated<=? AND result IS NOT NULL ORDER BY updated""", (since, cutoff))
+            return [dict(id=r["id"], title=self._payload(r)["title"][:100], state=r["state"]) for r in rows]
+
     def list_tasks(self, limit=50):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("limit 须为 1—100 的整数")

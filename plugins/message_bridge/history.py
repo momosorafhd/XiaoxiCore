@@ -86,12 +86,20 @@ def authoritative_anchor(index_path, anchor, owner):
         raise incomplete("无法只读核对 SnowLuma 分页锚点的来源") from None
 
 
-def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size=200, partial=None):
+def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size=200, partial=None, gaps=None, retry_gap=False):
     if stopped_at is None:
         return []
     lower, upper = math.floor(stopped_at), math.floor(started_at)
     if lower > upper:
         raise incomplete("停机时间晚于启动时间")
+    oldest = started_at
+
+    def mark_gap(reason):
+        if gaps is None:
+            raise incomplete(reason)
+        gaps[owner] = {"accounts": [owner], "stopped_at": stopped_at, "started_at": oldest,
+                       "duration_seconds": oldest - stopped_at, "history_gap": True, "reason": reason}
+
     anchor = 0
     seen_anchors = set()
     pages = []
@@ -104,6 +112,8 @@ def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size
         if not isinstance(rows, list):
             raise incomplete("历史查询未能覆盖停止接收时间")
         if not rows:
+            if anchor or retry_gap:
+                mark_gap("未取得更早的历史记录")
             break
         if not all(isinstance(row, dict) for row in rows):
             raise incomplete("历史查询含无效消息")
@@ -122,10 +132,13 @@ def collect(call, bot, owner, stopped_at, started_at, index_path=None, page_size
             partial[:0] = items
         if min(stamps) < lower:
             break
+        # Keep the edge second in both ranges. Message IDs deduplicate overlaps.
+        oldest = max(stopped_at, min(oldest, min(stamps)))
         # SnowLuma returns a page in ascending sequence order, anchor included.
         anchor = int(ids[0])
         if anchor in seen_anchors:
-            raise incomplete("历史分页没有继续向前")
+            mark_gap("历史分页没有继续向前")
+            break
         seen_anchors.add(anchor)
     result = {}
     for page in reversed(pages):

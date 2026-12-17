@@ -84,6 +84,8 @@ class DshBridge:
                     raise RuntimeError("测试未释放执行")
         if kind == "handoff":
             return "已核对需交接的事项"
+        if kind == "review":
+            return ""
         if kind == "think":
             return "思考完成"
         if kind == "dream":
@@ -285,10 +287,13 @@ class AssistantAcceptance(unittest.TestCase):
         self.idle()
         calls = []
         def summarize(session, messages, **kwargs):
+            self.assertTrue(kwargs["prompt"].endswith("【主人留言】总结重点"))
             calls.append((session, messages, kwargs["context"]))
             return '{"handoff":"x","selectedOriginals":["bad"]}' if len(calls)==1 else "fixed"
         self.dsh.execute = summarize
-        self.call("/handoff")
+        from flask import Flask, request
+        with Flask(__name__).test_request_context("/handoff", method="POST", json={"note": "总结重点"}):
+            self.call("/handoff", request=request)
         self.idle()
         self.assertEqual(calls, [("session-1", [], {})]*2)
         self.assertEqual(len(self.messages.sent), 1)
@@ -383,6 +388,25 @@ class AssistantAcceptance(unittest.TestCase):
         self.assertEqual(self.messages.windows[2], self.messages.windows[1])
         self.assertEqual(self.history()[-1], ("startup_unread", ["late"]))
         self.assertFalse(self.status()["startup_unread_retry_available"])
+
+    def test_manual_handoff_note_only_in_summary_prompt(self):
+        from flask import Flask, request
+        self.start_receiving()
+        self.receive(message("intro"))
+        self.idle()
+        for note in ("  记住这句话  ", "   "):
+            with Flask(__name__).test_request_context("/handoff", method="POST", json={"note": note}):
+                self.call("/handoff", request=request)
+            self.idle()
+            prompt = self.dsh.calls[-1][3]
+            if note.strip():
+                self.assertTrue(prompt.endswith("\n\n【主人留言】记住这句话"))
+            else:
+                self.assertNotIn("【主人留言】", prompt)
+            self.receive(message("after-" + str(len(self.dsh.calls))))
+            self.idle()
+            expected = "已核对需交接的事项"
+            self.assertEqual(self.dsh.calls[-1][-1]["handoff"], expected)
 
     def test_handoff_commits_only_after_new_session_works(self):
         self.start_receiving()
@@ -503,7 +527,7 @@ class AssistantAcceptance(unittest.TestCase):
         self.assertEqual(self.dsh.calls[-1][3:], ("", {}))
         self.assertEqual(self.messages.sent[-1], ("during", "回复 during"))
 
-    def test_dream_reads_only_today_and_keeps_fixed_range_on_correction(self):
+    def test_dream_reads_across_dates_and_keeps_fixed_range_on_correction(self):
         self.start_receiving()
         old_day = datetime.now(self.library.timezone).date() - timedelta(days=2)
         today = datetime.now(self.library.timezone).date().isoformat()
@@ -537,9 +561,9 @@ class AssistantAcceptance(unittest.TestCase):
         self.assertEqual(initial[3]["day"], today)
         self.assertEqual(initial[3]["existingDiary"]["version"], 3)
         self.assertNotIn("sourceMessages", initial[3])
-        # The older inbound is excluded, while its reply was actually sent today.
+        # Include the older inbound with its later reply.
         self.assertEqual(set(self.library.published[0][2]),
-                         {"archive-reply-old-owner", "archive-today-owner", "archive-reply-today-owner"})
+                         {"archive-old-owner", "archive-reply-old-owner", "archive-today-owner", "archive-reply-today-owner"})
         self.assertEqual(self.library.published[0][1]["expectedVersion"], 3)
         self.assertEqual(len(self.library.published), 1)
 
@@ -548,7 +572,7 @@ class AssistantAcceptance(unittest.TestCase):
         with closing(sqlite3.connect(database)) as db:
             progress = json.loads(db.execute("SELECT data FROM meta WHERE key='dream_coverage:UTC'").fetchone()[0])
         self.assertEqual(progress["floor"], 0)
-        self.assertEqual(progress["days"], {today: 2})
+        self.assertEqual(progress["through"], 2)
         self.assertIsNone(progress["attempt_order"])
 
     def test_dream_material_preserves_reply_time_and_channel(self):
@@ -831,7 +855,33 @@ class AssistantAcceptance(unittest.TestCase):
         self.idle()
         self.assertEqual(self.history(), [("chat", ["held"])])
         self.assertEqual(self.status()["startup_unread"]["state"], "empty")
-        self.assertTrue(self.status()["startup_unread_retry_available"])
+        self.assertFalse(self.status()["startup_unread_retry_available"])
+
+    def test_plain_daily_output_is_silent(self):
+        self.start_receiving()
+        self.dsh.execute = lambda *a, **kw: "ordinary final text"
+        self.receive(message("silent"))
+        self.idle()
+        self.assertEqual(self.messages.sent, [])
+        self.assertEqual(self.status()["last_delivery"]["state"], "silent")
+
+    def test_open_failure_reminds_only_next_matching_owner(self):
+        self.assertEqual(self.app.close(), [])
+        persona = PersonaStore(self.root / "isolated-persona.sqlite3")
+        self.addCleanup(persona.close)
+        self.builtins["persona"] = provider("persona", persona)
+        self.config["modules"]["persona"] = {"enabled": True, "config": {}}
+        self.cfg.write_text(json.dumps(self.config), encoding="utf-8")
+        self.open_app()
+        self.start_receiving()
+        self.dsh.fail_next_open = True
+        self.receive(message("lost"))
+        self.idle()
+        self.assertEqual(self.history(), [])
+        for peer, expected in [("other", False), ("owner", True), ("owner", False)]:
+            self.receive(dict(message("follow-" + str(len(self.history()))), peer=peer))
+            self.idle()
+            self.assertEqual("inputRecoveryText" in self.dsh.calls[-1][4], expected)
 
     def test_missing_current_session_fails_without_replacing_it(self):
         self.start_receiving()
@@ -957,6 +1007,53 @@ class AssistantAcceptance(unittest.TestCase):
                 opener.assert_not_called()
         self.assertIn("HTTPS", self.status()["last_ntfy_error"]["message"])
 
+    def test_idle_review_reuses_daily_once_and_yields_to_owner(self):
+        self.start_receiving()
+        self.receive(message("before-review"))
+        self.idle()
+        assistant = self.app.services.get("assistant")
+        snap = assistant.activity_snapshot()
+        entered, release = self.dsh.block("review")
+        self.addCleanup(release.set)
+        event = dict(snap["last_owner_origin"], id="idle-1", kind="idle_tick", target="think",
+                     time=time.time(), text="", ownerContactAt=snap["last_owner_message_at"],
+                     lastDreamAt=snap["last_dream_at"], event={})
+        self.assertTrue(assistant.enqueue_event(event)["accepted"])
+        self.assertTrue(entered.wait(3))
+        self.assertTrue(assistant.enqueue_event(event)["duplicate"])
+        self.assertEqual(assistant.activity_snapshot()["last_owner_message_at"], event["ownerContactAt"])
+        self.receive(message("after-review"))
+        self.wait_for(lambda: len(self.messages.sent) == 2)
+        self.idle()
+        reviews = [call for call in self.dsh.calls if call[1] == "review"]
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0][0], self.status()["session_id"])
+        self.assertIn("闲时回看", reviews[0][3])
+        self.assertFalse(release.is_set())
+
+    def test_dream_cannot_publish_partial_message_or_skip_page(self):
+        self.start_receiving()
+        self.receive(message("long-message", text="原"*13000))
+        self.idle()
+        original = self.dsh.execute
+        def incomplete(session, messages, **options):
+            if options["kind"] != "dream":
+                return original(session, messages, **options)
+            page = self.dsh.read_dream(session)
+            self.assertTrue(page["next"])
+            with self.assertRaises(ValueError):
+                self.dsh.read_dream(session, 1, 0)
+            return json.dumps(dict(diary=dict(body="unfinished"), memories=[], handoff="stop"))
+        self.dsh.execute = incomplete
+        self.call("/dream")
+        self.idle()
+        self.assertFalse(self.library.published)
+        self.assertIsNone(self.status()["last_dream_at"])
+        self.dsh.execute = original
+        self.call("/dream")
+        self.idle()
+        self.assertEqual(len(self.library.published), 1)
+
     def test_dream_paginates_today_without_injecting_dialogue(self):
         self.app.manager.update_config("assistant", {"maxBatchMessages": 12, "automaticDream": False,
                                                       "automaticHandoff": False})
@@ -1072,10 +1169,19 @@ class AssistantAcceptance(unittest.TestCase):
         self.assertEqual(self.messages.sent, [("ordinary", "回复 ordinary")])
         self.assertEqual(self.status()["state"], "running")
         self.assertEqual(self.status()["last_archive_error"]["operation"], "archive_chat")
+        # Restart while offline, then reconnect with the provider back online.
+        self.call("/stop")
+        self.call("/start")
+        self.idle()
         self.assertEqual(self.app.manager.start("library")["state"], "running")
+        assistant = self.app.services.get("assistant")
+        assistant.channel_link(False, time.time())
+        assistant.channel_link(True, time.time())
+        self.idle()
+        self.assertEqual(self.messages.sent, [("ordinary", "回复 ordinary")])
         self.receive(message("archived"))
         self.idle()
-        self.assertEqual([entry[0]["id"] for entry in self.library.archived], ["archived"])
+        self.assertEqual([entry[0]["id"] for entry in self.library.archived], ["ordinary", "archived"])
 
     def test_daily_handoff_counts_owner_messages_only(self):
         self.app.manager.update_config("assistant", {

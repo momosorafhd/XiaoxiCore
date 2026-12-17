@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,6 +208,28 @@ class PlatformLibraryTests(unittest.TestCase):
         self.assertNotEqual(refs[0],refs[1])
         rows = service.dispatch("sources", {"sourceRefs":refs[:2]})["items"]
         self.assertEqual({row["data"]["channelMessageId"] for row in rows},{"41","42"})
+
+    def test_reload_waits_for_recall(self):
+        service = self.library()
+        entered, release = threading.Event(), threading.Event()
+        def delayed(*args):
+            entered.set()
+            return release.wait(3)
+        service.policy.recall = delayed
+        with ThreadPoolExecutor(2) as workers:
+            call = workers.submit(service.recall, "text", "session", "message")
+            self.assertTrue(entered.wait(2))
+            reload = workers.submit(self.core.manager.reload, "library")
+            try:
+                self.assertFalse(reload.done())
+                with self.assertRaises(TimeoutError):
+                    reload.result(timeout=.15)
+            finally:
+                release.set()
+            self.assertTrue(call.result())
+            self.assertEqual(reload.result()["state"], "running")
+        with self.assertRaises(PlatformError):
+            service.reinforce()
 
     def test_independent_stop_start_and_code_reload_keep_database(self):
         self.login()

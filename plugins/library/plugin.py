@@ -17,8 +17,13 @@ WRITE_OPERATIONS = ("record", "revise", "write_diary", "mark_delete", "cancel_de
 class Plugin:
     @staticmethod
     def validate_config(config):
+        if isinstance(config, dict):
+            config = config.copy()
+            for flag in ("recall", "shadow", "reinforce"):
+                if type(config.pop(flag, True)) is not bool:
+                    raise ValueError(flag + " 必须为布尔值")
         if not isinstance(config, dict) or set(config) - {"timezone", "encoderPython", "modelDir", "encoderId"}:
-            raise ValueError("图书馆配置只接受 timezone、encoderPython、modelDir 和 encoderId")
+            raise ValueError("图书馆配置只接受 timezone、encoderPython、modelDir、encoderId 和三个开关 recall、shadow、reinforce")
         if any(not isinstance(value, str) or not value.strip() for value in config.values()):
             raise ValueError("图书馆配置字段须为非空字符串")
         try:
@@ -41,7 +46,7 @@ class Plugin:
         self._backend = LibraryV04(context.data_dir / "library.sqlite3", encoder=encoder)
         self._backend.start_vector_worker()
 
-        self._service = LibraryService(self._backend, timezone)
+        self._service = LibraryService(self._backend, timezone, config)
         context.services.provide("library", self._service)
         context.http.register("GET", "/v04/status", self._http_status)
         for operation in READ_OPERATIONS + WRITE_OPERATIONS:
@@ -50,6 +55,7 @@ class Plugin:
     def stop(self):
         backend = getattr(self, "_backend", None)
         if backend is not None:
+            self._service.policy.close()
             if not backend.close():
                 raise RuntimeError("图书馆索引线程未正常退出，请重启 Core")
             self._backend = None

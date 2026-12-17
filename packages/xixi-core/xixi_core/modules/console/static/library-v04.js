@@ -2,7 +2,7 @@
 // Original v0.4 reader connected to the platform Library plugin.
 (() => {
   const by=id=>document.getElementById(id), all=selector=>[...document.querySelectorAll(selector)];
-  const CATEGORIES=['事实与经历','认识与判断','兴趣','黑话与名词解释','资料'], SEARCH_CATEGORIES=CATEGORIES.slice(1);
+  const CATEGORIES=['事实与经历','认识与判断','兴趣','黑话与名词解释','资料'], SEARCH_CATEGORIES=CATEGORIES, OWNER_RULE_TAG='主人规则';
   const base=globalThis.XIXI_ADMIN_BASE||'', libraryPath=base+'/api/modules/library/v04/';
   const state={restoring:false,view:'items',query:'',items:[],next:null,total:0,current:null,versions:[],historical:false,listEpoch:0,readEpoch:0,editing:null,chatRequest:null,chatCursor:null};
   const intents=new Map(),restoreIntents=new Map();let toastTimer;
@@ -37,17 +37,18 @@
       if(by('filter-tags').value)params.set('tags',by('filter-tags').value);
       const cats=all('[name="search-category"]:checked').map(x=>x.value);if(cats.length)params.set('categories',cats.join(','));
     }
-    if(state.current?.id&&['items','diary'].includes(state.view)){params.set('id',state.current.id);if(state.historical)params.set('version',String(state.current.version));}
+    if(state.current?.id&&['items','rules','diary'].includes(state.view)){params.set('id',state.current.id);if(state.historical)params.set('version',String(state.current.version));}
     if(state.view==='diary'&&by('diary-date').value)params.set('date',by('diary-date').value);
     history[replace?'replaceState':'pushState']({},'',location.pathname+'?'+params);
   }
   function syncView() {
     all('[data-view]').forEach(tab=>tab.setAttribute('aria-selected',String(tab.dataset.view===state.view)));
-    by('items-tools').hidden=state.view!=='items';by('items-caption').hidden=!['items','diary'].includes(state.view);
+    by('items-tools').hidden=state.view!=='items';by('items-caption').hidden=!['items','rules','diary'].includes(state.view);
     by('diary-tools').hidden=state.view!=='diary';by('chat-tools').hidden=state.view!=='chat';by('maintenance-tools').hidden=state.view!=='maintenance';
-    by('library-layout').hidden=!['items','diary'].includes(state.view);by('new-entry').hidden=state.view!=='items';
-    all('.layout-toggle').forEach(button=>button.hidden=!['items','diary'].includes(state.view));
-    document.title='小希图书馆-'+({items:by('catalog-category').value||'全部分类',diary:'日记',chat:'原始对话',maintenance:'维护'}[state.view]);
+    by('library-layout').hidden=!['items','rules','diary'].includes(state.view);by('new-entry').hidden=!['items','rules'].includes(state.view);
+    const label=by('new-entry').querySelector('.desktop-label');if(label)label.textContent=state.view==='rules'?'规则':'内容';
+    all('.layout-toggle').forEach(button=>button.hidden=!['items','rules','diary'].includes(state.view));
+    document.title='助手图书馆-'+({items:by('catalog-category').value||'全部分类',rules:'主人规则',diary:'日记',chat:'原始对话',maintenance:'维护'}[state.view]);
     by('clear-search').hidden=!state.query;
   }
   function clearReader() {
@@ -56,30 +57,31 @@
   }
   function renderList() {
     const list=by('entry-list');list.replaceChildren();
-    if(!state.items.length){const empty=el('div',undefined,'list-empty');empty.append(el('h3','暂时没有内容'),el('p',state.query?'可调整关键词和查询分类。':'可以更换分类或日期。'));list.append(empty);}
+    if(!state.items.length){const empty=el('div',undefined,'list-empty');empty.append(el('h3',state.view==='rules'?'还没有主人规则':'暂时没有内容'),el('p',state.view==='rules'?'点右上角“新增规则”写一份，复制编号后即可在提示词或插件里固定读取。':state.query?'可调整关键词和查询分类。':'可以更换分类或日期。'));list.append(empty);}
     for(const item of state.items) {
       const button=el('button',undefined,'entry-card'+(state.current?.id===item.id?' selected':''));button.type='button';button.dataset.entryId=item.id;
       button.append(el('div',title(item),'entry-title'));
       const excerpt=state.view==='diary'?item.body:item.category==='资料'?item.summary:item.excerpt;
       button.append(el('div',String(excerpt||'').slice(0,180),'entry-excerpt'));
-      const meta=el('div',undefined,'entry-meta');meta.append(el('span',item.category||'日记','badge'),el('span','v'+item.version),el('time',formatDate(item.updated)));
-      if(item.status==='delete_marked')meta.append(el('span','待删除','badge retired'));if(item.needsReview)meta.append(el('span','待整理','badge'));
+      const meta=el('div',undefined,'entry-meta');meta.append(el('span',state.view==='rules'?OWNER_RULE_TAG:item.category||'日记','badge'),el('span','v'+item.version),el('time',formatDate(item.updated)));
+      if(item.status==='delete_marked')meta.append(el('span','待删除','badge retired'));if(item.status==='inactive')meta.append(el('span','不活跃','badge'));if(item.starred)meta.append(el('span','★','badge'));if(item.needsReview)meta.append(el('span','待整理','badge'));
       button.append(meta);button.onclick=()=>action(button,()=>state.view==='diary'?openDiary(item):openItem(item.id));list.append(button);
     }
-    by('list-caption').textContent=state.view==='diary'?'独立日记':state.query?'查询结果 · '+all('[name="search-category"]:checked').map(x=>x.value).join('、'):'分类目录 · '+(by('catalog-category').value||'五个并列分类');
+    by('list-caption').textContent=state.view==='diary'?'独立日记':state.view==='rules'?'主人规则 · 存于「资料」且不参加日常自动召回，按编号固定供提示词或插件读取':state.query?'查询结果 · '+all('[name="search-category"]:checked').map(x=>x.value).join('、'):'分类目录 · '+(by('catalog-category').value||'五个并列分类');
     by('list-progress').textContent=state.items.length+' / '+state.total+' 条';by('load-more').hidden=state.next===null;
   }
   async function loadEntries(append=false) {
-    if(!['items','diary'].includes(state.view))return;
+    if(!['items','rules','diary'].includes(state.view))return;
     const epoch=++state.listEpoch,view=state.view,offset=append?state.next:0;
     if(append&&offset===null)return;
     by('list-error').hidden=true;by('entry-list').setAttribute('aria-busy','true');
     try {
       let result;
       if(view==='diary')result=await call('diary',{limit:30,offset,...(by('diary-date').value?{date:by('diary-date').value}:{})});
+      else if(view==='rules')result=await call('list',{limit:30,offset,status:'active',category:'资料',tags:[OWNER_RULE_TAG]});
       else {
         const args={limit:30,offset,status:by('entry-status').value};const tags=split(by('filter-tags').value);if(tags.length)args.tags=tags;
-        if(state.query){const categories=all('[name="search-category"]:checked').map(x=>x.value);if(!categories.length)throw new Error('查询需要至少选择一个分类；事实与经历请使用目录浏览。');if(args.status!=='active')throw new Error('简单查询只读取有效条目；查看待删除内容请清除查询后浏览目录。');result=await call('search',{...args,query:state.query,categories});}
+        if(state.query){const categories=all('[name="search-category"]:checked').map(x=>x.value);if(!categories.length)throw new Error('查询需要至少选择一个分类。');if(args.status!=='active')throw new Error('简单查询只读取有效条目；查看待删除内容请清除查询后浏览目录。');result=await call('search',{...args,query:state.query,categories});}
         else {if(by('catalog-category').value)args.category=by('catalog-category').value;result=await call('list',args);}
       }
       if(epoch!==state.listEpoch||view!==state.view)return;
@@ -99,8 +101,15 @@
     by('reader-content').hidden=false;by('reader-empty').hidden=true;by('library-layout').classList.add('reader-open');
     by('detail-title').textContent=title(item);by('reader-type').textContent=item.category||'独立日记';
     by('detail-meta').textContent=item.id+' · v'+item.version+' · '+formatDate(item.updated)+(item.status==='delete_marked'?' · 已设置删除标记':'');
+    if(item.category)by('detail-meta').textContent+=[
+      item.tier==='long'?'长期':'普通',item.starred?'★':'',item.lessRecall?'少提':'',item.status==='inactive'?'不活跃':'',
+      item.eventTime?'发生于 '+item.eventTime:'',item.reinforcedAt?'强化于 '+formatDate(item.reinforcedAt):''
+    ].filter(Boolean).map(x=>' · '+x).join('');
+    by('toggle-active').textContent=item.status==='inactive'?'恢复活跃':'设为不活跃';
+    by('toggle-star').textContent=item.starred?'取消星标':'加星';
+    for(const id of ['toggle-active','toggle-star'])by(id).disabled=state.historical||item.status==='delete_marked';
     by('historical-banner').hidden=!state.historical;by('historical-banner').textContent=state.historical?'当前查看历史版本，编辑请先切回最新版本。':'';
-    by('edit-entry').disabled=state.historical;by('reader-menu-button').hidden=item.kind==='diary';by('reader-menu').hidden=true;
+    by('edit-entry').disabled=state.historical;by('copy-id').hidden=item.kind==='diary';by('reader-menu-button').hidden=item.kind==='diary';by('reader-menu').hidden=true;
     by('retire-entry').hidden=item.status==='delete_marked';by('restore-entry').hidden=item.status!=='delete_marked';by('retire-entry').disabled=state.historical;by('restore-entry').disabled=state.historical;
     renderBody(item);
     const sources=by('detail-links');sources.replaceChildren();
@@ -149,24 +158,36 @@
     await loadEntries();toast('已恢复为一个新版本，旧版本仍保留。');
   }
   function showEditor(item=null) {
-    state.editing=item;by('editor-title').textContent=item?'编辑内容':'新增内容';by('editor-error').hidden=true;
+    state.editing=item;const isRule=state.view==='rules'||(item?.category==='资料'&&(item?.tags||[]).includes(OWNER_RULE_TAG));
+    by('editor-title').textContent=item?(isRule?'编辑主人规则':'编辑内容'):(isRule?'新增主人规则':'新增内容');by('editor-error').hidden=true;
     const diary=item?.kind==='diary';by('editor-category-label').hidden=diary;by('editor-tags-label').hidden=diary;by('editor-aliases-label').hidden=diary;
-    by('new-category').value=item?.category||by('catalog-category').value||'认识与判断';by('new-title').value=item?.title||'';by('new-content').value=item?.body||'';by('new-summary').value=item?.summary||'';by('new-tags').value=(item?.tags||[]).join('，');by('new-aliases').value=(item?.aliases||[]).join('，');by('summary-valid').checked=false;syncSummary();
-    by('editor-hint').textContent=diary?'保存现有日记的新版本，不加入常规查询。':'保存到新图书馆，自动同步关键词并排队生成向量。';by('editor').showModal();
+    by('new-category').value=item?.category||(isRule?'资料':by('catalog-category').value||'认识与判断');by('new-title').value=item?.title||'';by('new-content').value=item?.body||'';by('new-summary').value=item?.summary||'';by('new-tags').value=(item?.tags||(isRule?[OWNER_RULE_TAG]:[])).join('，');by('new-aliases').value=(item?.aliases||[]).join('，');by('summary-valid').checked=Boolean(isRule&&item?.category==='资料');syncSummary();
+    by('editor-hint').textContent=diary?'保存现有日记的新版本，不加入常规查询。':isRule?'保存到「资料」（带「主人规则」标签），不参加日常自动召回，保存后按编号即刻生效。':'保存到新图书馆，自动同步关键词并排队生成向量。';by('editor').showModal();
   }
-  function syncSummary() {const material=state.editing?.kind!=='diary'&&by('new-category').value==='资料';by('summary-label').hidden=!material;by('new-summary').required=material;by('summary-valid-label').hidden=!(material&&state.editing?.category==='资料');}
+  function syncSummary() {const material=state.editing?.kind!=='diary'&&by('new-category').value==='资料';const isRule=state.view==='rules'||split(by('new-tags').value).includes(OWNER_RULE_TAG);by('summary-label').hidden=!material;by('new-summary').required=material&&!isRule;by('summary-valid-label').hidden=!(material&&state.editing?.category==='资料');}
   async function saveEditor() {
     const editing=state.editing,body=by('new-content').value,title=by('new-title').value.trim();if(!body.trim())throw new Error('正文不能为空。');let saved;
     if(editing?.kind==='diary')saved=await mutate('write_diary',{day:editing.day,expectedVersion:editing.version,title,body,sourceRefs:editing.sourceRefs||[]});
     else {
-      const category=by('new-category').value,summary=category==='资料'?by('new-summary').value.trim():'';
+      const category=by('new-category').value,tags=split(by('new-tags').value),isRule=state.view==='rules'||tags.includes(OWNER_RULE_TAG);
+      if(state.view==='rules'&&!tags.includes(OWNER_RULE_TAG))tags.unshift(OWNER_RULE_TAG);
+      let summary=category==='资料'?by('new-summary').value.trim():'';
+      if(category==='资料'&&!summary&&isRule)summary='主人手工维护的规则：'+(title||'未命名规则');
       if(category==='资料'&&!summary)throw new Error('资料必须单独填写摘要。');
-      if(editing?.category==='资料'&&category==='资料'&&body!==editing.body&&summary===editing.summary&&!by('summary-valid').checked)throw new Error('请更新资料摘要，或确认沿用的摘要仍然适用。');
-      const changes={category,title,body,summary,tags:split(by('new-tags').value),aliases:split(by('new-aliases').value)};
+      const unchanged=editing?.category==='资料'&&category==='资料'&&body!==editing.body&&summary===editing.summary;
+      if(unchanged&&!by('summary-valid').checked&&!isRule)throw new Error('请更新资料摘要，或确认沿用的摘要仍然适用。');
+      const changes={category,title,body,summary,tags,aliases:split(by('new-aliases').value),...(unchanged&&(by('summary-valid').checked||isRule)?{summaryUnchanged:true}:{})};
       saved=editing?await mutate('revise',{id:editing.id,expectedVersion:editing.version,changes}):await mutate('record',changes);
     }
     by('editor').close();await loadEntries();if(editing?.kind==='diary')await openDiary(saved);else await openItem(saved.id);toast('已保存到新图书馆。');
   }
+  for(const id of ['toggle-active','toggle-star'])by(id).onclick=()=>action(by(id),async()=>{
+    const item=state.current;
+    if(!item||state.historical||item.status==='delete_marked')return;
+    const changes=id==='toggle-active'?{status:item.status==='active'?'inactive':'active'}:{starred:!item.starred};
+    await mutate('revise',{id:item.id,expectedVersion:item.version,changes});
+    await openItem(item.id);await loadEntries();
+  });
   async function markDeleted(cancel=false) {
     if(!state.current||state.historical)return;
     if(!confirm(cancel?'取消该条目的删除标记？':'设置删除标记？内容和历史仍然保留，不会永久删除。'))return;
@@ -179,7 +200,7 @@
   }
   async function changeView(view,push=true) {
     state.listEpoch++;clearReader();state.view=view;state.items=[];state.next=null;syncView();if(push)route();
-    if(['items','diary'].includes(view))await loadEntries();else if(view==='maintenance')await loadIndex();
+    if(['items','rules','diary'].includes(view))await loadEntries();else if(view==='maintenance')await loadIndex();
   }
   async function readChat(args,append=false) {
     const result=await call('chat_history',args);state.chatRequest=args;state.chatCursor=result.pagination.nextCursor;
@@ -192,7 +213,7 @@
   by('toggle-filter').onclick=()=>{by('filters').hidden=!by('filters').hidden;by('toggle-filter').setAttribute('aria-expanded',String(!by('filters').hidden));};
   by('apply-filter').onclick=()=>action(null,async()=>{route();await loadEntries();});
   by('reset-filter').onclick=()=>action(null,async()=>{by('entry-status').value='active';by('filter-tags').value='';all('[name="search-category"]').forEach(box=>box.checked=box.value==='认识与判断');route();await loadEntries();});
-  by('refresh').onclick=()=>action(by('refresh'),async()=>{if(['items','diary'].includes(state.view))await loadEntries();else if(state.view==='maintenance')await loadIndex();else if(state.chatRequest)await readChat({...state.chatRequest,cursor:undefined});});
+  by('refresh').onclick=()=>action(by('refresh'),async()=>{if(['items','rules','diary'].includes(state.view))await loadEntries();else if(state.view==='maintenance')await loadIndex();else if(state.chatRequest)await readChat({...state.chatRequest,cursor:undefined});});
   by('load-more').onclick=()=>action(by('load-more'),()=>loadEntries(true));by('new-entry').onclick=()=>showEditor();
   by('edit-entry').onclick=()=>showEditor(state.current);by('new-category').onchange=syncSummary;
   by('entry-form').onsubmit=event=>{event.preventDefault();const button=by('save-entry');button.disabled=true;by('editor-error').hidden=true;saveEditor().catch(error=>{by('editor-error').textContent=error.message;by('editor-error').hidden=false;}).finally(()=>button.disabled=false);};
@@ -202,6 +223,7 @@
   by('read-formatted').onclick=()=>{by('detail-body').hidden=false;by('detail-source').hidden=true;by('read-formatted').setAttribute('aria-selected','true');by('read-source').setAttribute('aria-selected','false');};
   by('read-source').onclick=()=>{by('detail-body').hidden=true;by('detail-source').hidden=false;by('read-formatted').setAttribute('aria-selected','false');by('read-source').setAttribute('aria-selected','true');};
   by('back-to-list').onclick=()=>by('library-layout').classList.remove('reader-open');by('expand-reader').onclick=()=>by('library-layout').classList.toggle('reading-expanded');
+  by('copy-id').onclick=()=>action(null,async()=>{if(!state.current?.id)return;const id=state.current.id;if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(id);}else{const t=document.createElement('textarea');t.value=id;document.body.append(t);t.select();document.execCommand('copy');t.remove();}toast('已复制条目编号：'+id);});
   by('copy-link').onclick=()=>action(null,async()=>{await navigator.clipboard.writeText(location.href);toast('链接已复制。');});
   by('diary-form').onsubmit=event=>{event.preventDefault();clearReader();route();action(event.submitter,()=>loadEntries());};
   by('chat-form').onsubmit=event=>{event.preventDefault();if(by('chat-date').value&&(by('chat-from').value||by('chat-to').value)){toast('日期和起止时间范围请选择一种，避免范围冲突。',true);return;}const args={recent:Number(by('chat-limit').value),limit:Number(by('chat-limit').value)};if(by('chat-date').value)args.date=by('chat-date').value;for(const key of ['from','to'])if(by('chat-'+key).value)args[key]=new Date(by('chat-'+key).value).toISOString();if(by('chat-around').value.trim()){args.around=by('chat-around').value.trim();args.before=10;args.after=10;delete args.recent;}action(event.submitter,()=>readChat(args));};
@@ -213,12 +235,12 @@
   by('read-schema').onclick=()=>action(by('read-schema'),async()=>{by('sql-result').textContent=JSON.stringify(await call('schema',{}),null,2);});
   async function restoreRoute() {
     state.restoring=true;try {
-    const params=new URLSearchParams(location.search),view=params.get('view')||'items';state.view=['items','diary','chat','maintenance'].includes(view)?view:'items';state.query=params.get('q')||'';by('search-keywords').value=state.query;
+    const params=new URLSearchParams(location.search),view=params.get('view')||'items';state.view=['items','rules','diary','chat','maintenance'].includes(view)?view:'items';state.query=params.get('q')||'';by('search-keywords').value=state.query;
     if(params.has('category'))by('catalog-category').value=CATEGORIES.includes(params.get('category'))?params.get('category'):'';
-    if(['active','delete_marked','all'].includes(params.get('status')))by('entry-status').value=params.get('status');
+    if(['active','inactive','delete_marked','all'].includes(params.get('status')))by('entry-status').value=params.get('status');
     if(params.has('tags'))by('filter-tags').value=params.get('tags');if(params.has('date'))by('diary-date').value=params.get('date');
     if(params.has('categories')){const cats=split(params.get('categories'));all('[name="search-category"]').forEach(box=>box.checked=cats.includes(box.value));}
-    clearReader();syncView();if(['items','diary'].includes(state.view)){await loadEntries();const id=params.get('id');if(id){const version=/^[1-9][0-9]*$/.test(params.get('version')||'')?Number(params.get('version')):undefined;if(state.view==='items')await openItem(id,version);else await openDiary({id},version);}}else if(state.view==='maintenance')await loadIndex();
+    clearReader();syncView();if(['items','rules','diary'].includes(state.view)){await loadEntries();const id=params.get('id');if(id){const version=/^[1-9][0-9]*$/.test(params.get('version')||'')?Number(params.get('version')):undefined;if(state.view==='diary')await openDiary({id},version);else await openItem(id,version);}}else if(state.view==='maintenance')await loadIndex();
     } finally {state.restoring=false;}
   }
   window.addEventListener('popstate',()=>action(null,restoreRoute));

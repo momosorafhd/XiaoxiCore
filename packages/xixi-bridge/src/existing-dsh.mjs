@@ -16,16 +16,16 @@ import { validateLibraryMode, isLibraryToolName, requireAvailableMaintenance } f
 
 const READ_NAMES = Object.keys(definitions).filter(n => /^(?:memory_search|library_(?:search|list|get|glossary|diary|sources|chat_history|chat_search|schema|sql|query|terms|read)|history_|task_(?:status|result_read|artifact_read))/.test(n));
 const TERMINAL = new Set(['completed','failed','stopped','quarantined']);
-const PLATFORM_LIBRARY_WRITE_TOOLS = ['library_record','library_revise','library_mark_delete','library_cancel_delete'];
-const PLATFORM_LIBRARY_TOOLS = ['library_search','library_read',...PLATFORM_LIBRARY_WRITE_TOOLS];
+const PLATFORM_LIBRARY_WRITE_TOOLS = ['library_feedback','library_record','library_revise','library_mark_delete','library_cancel_delete'];
+const PLATFORM_LIBRARY_TOOLS = ['library_list','library_search','library_read',...PLATFORM_LIBRARY_WRITE_TOOLS];
 const TASK_READ_TOOLS = ['task_status','task_result_read','task_artifact_read'];
 const PLATFORM_MEDIA_TOOLS = ['send_image','send_file'];
 const PLATFORM_OUTBOUND_TOOLS = new Set(['send_message',...PLATFORM_MEDIA_TOOLS]);
 const PLATFORM_ASSISTANT_TOOLS = {
-  daily:['send_message',...PLATFORM_MEDIA_TOOLS,'ask_think','notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
-  think:['send_message',...PLATFORM_MEDIA_TOOLS,'message_daily','task_create','task_cancel','task_list','session_list','session_read',...TASK_READ_TOOLS,'notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
+  daily:['system_inspect','send_message',...PLATFORM_MEDIA_TOOLS,'ask_think','notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
+  think:['system_inspect','send_message',...PLATFORM_MEDIA_TOOLS,'message_daily','task_create','task_cancel','task_list','session_list','session_read',...TASK_READ_TOOLS,'notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
   work:[...TASK_READ_TOOLS,'task_artifact_write',...PLATFORM_MEDIA_TOOLS,'notify_emergency'],
-  dream:['dream_read_dialogue'],
+  dream:['system_inspect','task_result_read','task_artifact_read','dream_read_dialogue'],
 };
 const platformTools = input => [...(input?.libraryTools??[]), ...(input?.assistantTools??[])];
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -242,15 +242,24 @@ export class ExistingDshBridge {
         if(input&&TERMINAL.has(input.status))throw Error('CORE_INPUT_NOT_ACTIVE_OR_STOPPED');
         const scopes=c.platformLibraryTools?platformTools(input?.input):this.scopes(this.store.get('session',id));
         if(!scopes?.includes(name))throw Error('CORE_TOOL_SCOPE_DENIED');
+        if(name==='system_inspect')return {ok:true,data:{sessionKind:c.kind,platformTools:scopes,
+          library:scopes.includes('library_search')?'五类活跃条目，原话和日记不参与检索。':'本轮无检索',
+          dialogue:scopes.includes('dream_read_dialogue')?'本批原话和本批任务结论':undefined}};
         const isOutbound=PLATFORM_OUTBOUND_TOOLS.has(name);
         const requestId=isOutbound?'send-'+hash([id,inputId,exec.callId]):id+':'+exec.callId;
-        if(isOutbound)this.store.set('send',requestId,{sessionId:id,inputId,status:'unknown'});
+        const legacySend=isOutbound&&!c.platformLibraryTools;
+        // Only old clients echo final text to QQ. Keep their suppression on this input.
+        const rememberLegacySend=delta=>{
+          const row=this.store.get('input',inputId);
+          this.store.set('input',inputId,{...row,legacySends:(row.legacySends??0)+delta});
+        };
+        if(legacySend)rememberLegacySend(1);
         this.store.set('work-tool',requestId,{sessionId:id,inputId,name,status:'running'});
         const origin=input?.input.assistantOrigin;
         const result=await this.callback({sessionId:id,sessionKind:c.kind,inputId,tool:name,args,requestId,...(origin?{origin}:{})},exec.signal);
-        if(isOutbound){
+        if(legacySend){
           const status=result?.state??result?.data?.state??result?.data?.status??result?.state??result?.status;
-          this.store.set('send',requestId,{sessionId:id,inputId,status:result?.ok===false&&!['unknown','sending'].includes(status)?'failed':status??'unknown'});
+          if(result?.ok===false&&!['unknown','sending'].includes(status))rememberLegacySend(-1);
         }
         this.store.set('work-tool',requestId,{sessionId:id,inputId,name,status:'completed'});
         if(name==='task_artifact_write'){
@@ -269,10 +278,15 @@ export class ExistingDshBridge {
     return this.serial.run('deliver:'+id,async()=>{
       const old=this.store.get('input',input.inputId);
       if(old){if(old.sessionId!==id||(old.inputHash??hash(old.input))!==hash(input))throw Error('INPUT_ID_CONFLICT');return this.input(id,input.inputId);}
-      const agent=await this.getAgent(id);
       const activeId=this.store.get('active-input',id),active=activeId&&this.store.get('input',activeId);
       if(this.store.get('input-abort',input.inputId)===id)return {status:'stopped',beforeSubmission:true};
-      if(active&&!TERMINAL.has(active.status))throw Error('SESSION_HAS_UNSETTLED_INPUT');
+      if(active&&!TERMINAL.has(active.status)){
+        // Only durable evidence for this input can release the session. Do not resume its inbox.
+        if(active.sessionId===id)await this.reconcile(id,activeId,{terminalOnly:true}).catch(()=>{});
+        if(!TERMINAL.has(this.store.get('input',activeId)?.status))
+          throw Error(`SESSION_HAS_UNSETTLED_INPUT ${id} ${activeId}`);
+      }
+      const agent=await this.getAgent(id);
       const c=this.store.get('session',id);
       if(input.libraryTools!==undefined&&(!c.platformLibraryTools||!Array.isArray(input.libraryTools)||
         input.libraryTools.some(name=>!PLATFORM_LIBRARY_TOOLS.includes(name)||(!['daily','think'].includes(c.kind)&&PLATFORM_LIBRARY_WRITE_TOOLS.includes(name)))||input.libraryTools.length!==new Set(input.libraryTools).size))
@@ -383,7 +397,7 @@ export class ExistingDshBridge {
         matchesConfigured:actual===expected,matchesEffective:sha256===effective,observedAt:new Date().toISOString(),source:'native-system-message-event'});
     }
     if(event.type==='request/context')this.store.set('request-context',id,event.data);
-    if(event.type==='compaction/end')this.store.set('native-compaction',id,true);
+    if(event.type==='compaction/end'){this.store.set('native-compaction',id,true);this.store.set('generation',id,(this.store.get('generation',id)??0)+1);}
     if(['request/context','request/usage','step/end','compaction/end'].includes(event.type))void this.publishUsage(id,event.type==='compaction/end').catch(()=>this.store.set('usage-error',id,{at:Date.now(),error:'Usage update failed'}));
     const inputId=this.store.get('active-input',id),r=inputId&&this.store.get('input',inputId);
     if(!r||TERMINAL.has(r.status))return;
@@ -407,12 +421,12 @@ export class ExistingDshBridge {
   }
   async settle(id,inputId,reason){
     const r=this.store.get('input',inputId);if(!r||TERMINAL.has(r.status))return r;
-    const sent=this.store.all('send').some(s=>s.inputId===inputId&&s.status!=='failed');
+    const sent=r.legacySends>0;
     const result={...r,status:reason.kind==='completed'?'completed':reason.kind==='aborted'?'stopped':'failed',text:sent?'':r.output??'',usage:await this.usage(id),nativeCompaction:!!this.store.get('native-compaction',id),...(reason.kind==='completed'?{}:{error:JSON.stringify(reason)})};
     if(reason.kind==='completed'){const c=this.store.get('session',id),a=this.ctx.agents.get(c.remoteId);this.store.set('host','online-verification',{onlineVerified:true,verifiedAt:new Date().toISOString(),provider:a?.model.current()?.provider,model:a?.model.current()?.model,method:'completed-existing-dsh-turn'});}
     return this.store.set('input',inputId,result);
   }
-  async reconcile(id,inputId){
+  async reconcile(id,inputId,{terminalOnly=false}={}){
     const c=this.store.get('session',id),r=this.store.get('input',inputId);if(!c||!r)return;
     // Read only the Session created by this installation; never list/search user Sessions.
     const records=[];let beforeSeq;
@@ -423,12 +437,23 @@ export class ExistingDshBridge {
     }
     const events=records.map(x=>x.event).filter(e=>e.seq>=r.cursor);
     const user=events.find(e=>e.type==='user/message'&&e.data?.source?.rpcId===inputId);
+    if(user){
+      const after=events.filter(e=>e.seq>user.seq);
+      const end=after.find(e=>e.type==='turn/end'||(e.type==='user/message'&&e.data?.source?.rpcId
+        &&e.data.source.kind!=='xixi-owner-steer'));
+      if(end?.type==='turn/end'&&end.data?.reason?.kind){
+        const output=after.filter(e=>e.seq<end.seq&&e.type==='assistant/message').map(textOf).at(-1)??r.output??'';
+        const latest=this.store.get('input',inputId);
+        if(TERMINAL.has(latest.status))return latest;
+        this.store.set('input',inputId,{...latest,output});
+        return this.settle(id,inputId,end.data.reason);
+      }
+    }
+    if(terminalOnly)return;
     const inbox={'next-turn':[],'next-step':[]};
     for(const e of events)if(e.type==='agent/inbox/spliced'&&inbox[e.data.target])inbox[e.data.target].splice(e.data.start,e.data.removedCount??0,...(e.data.inserted??[]));
     const queued=Object.values(inbox).some(items=>items.some(m=>m.source?.rpcId===inputId));
     if(user){
-      const after=events.filter(e=>e.seq>user.seq);const end=after.find(e=>e.type==='turn/end');
-      if(end){const output=after.filter(e=>e.seq<end.seq&&e.type==='assistant/message').map(textOf).at(-1)??'';this.store.set('input',inputId,{...r,output});return this.settle(id,inputId,end.data.reason);}
       this.store.set('input',inputId,{...r,status:this.ctx.agents.get(c.remoteId)?.status==='running'?'running':'unknown',error:'Claimed input has no durable turn end; awaiting terminal evidence'});
     }else if(queued){
       this.store.set('input',inputId,{...r,status:'accepted',recoveryEvidence:{durablePendingInput:true,claimed:false}});
@@ -444,7 +469,7 @@ export class ExistingDshBridge {
       return {status:'stopped',beforeSubmission:true};
     if(!r||r.sessionId!==id)return {status:'not_found'};
     if(r.status==='unknown')await this.reconcile(id,inputId).catch(()=>{});
-    const latest=this.store.get('input',inputId);const {input,output,...status}=latest;return status;
+    const latest=this.store.get('input',inputId);const {input,output,legacySends,...status}=latest;return status;
   }
   async waitInput(id,inputId){
     for(let n=0;n<600;n++){
@@ -456,7 +481,7 @@ export class ExistingDshBridge {
   async state(id){
     const c=this.store.get('session',id);if(!c)throw Error('SESSION_NOT_OWNED_BY_CORE');
     const s=await this.ctx.sessionController.state({sessionId:c.remoteId},signal());
-    return {id,kind:c.kind,agentPreset:presetOf(c),status:s.running?'running':'idle',busy:s.running,inbox:s.queue?.length??0,pendingInput:s.pendingInput,remoteSessionId:c.remoteId};
+    return {id,generation:this.store.get('generation',id)??0,kind:c.kind,agentPreset:presetOf(c),status:s.running?'running':'idle',busy:s.running,inbox:s.queue?.length??0,pendingInput:s.pendingInput,remoteSessionId:c.remoteId};
   }
   async usage(id){
     const c=this.store.get('session',id);if(!c)throw Error('SESSION_NOT_OWNED_BY_CORE');
