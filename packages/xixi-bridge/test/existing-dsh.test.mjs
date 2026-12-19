@@ -425,3 +425,59 @@ for(const evidence of ['ended','inbox','none'])test('delivery checks old input '
     assert.equal(f.calls.prompt,1);
   }
 });
+
+test('owner decision follows consumed steering, not arrival time',async t=>{
+  const f=await fixture(t,{callback:async ({tool})=>({ok:true,data:{status:tool==='no_reply'?'no_reply':'sent'}})});
+  const s=await f.b.session({id:'guard',kind:'daily',platformLibraryTools:true,toolScopes:[]});
+  const assistantOrigin={channel:'onebot:test',peer:'owner'};
+  await f.b.deliver(s.id,{inputId:'first',text:'one',assistantTools:['send_message','no_reply'],assistantOrigin});
+  const agent=f.agents.get(s.remoteSessionId), tools=f.calls.toolsByAgent.get(agent.id);
+  const stop=()=>f.ctx.bail('agent/turn-stopping',{agent,signal:new AbortController().signal});
+  f.emit(agent,'assistant/message',{content:[{type:'text',text:'not delivered'}]});
+  stop();
+  assert.equal(agent.inbox.nextStep.shift().source.kind,'xixi-reply-check');
+  await f.b.steer(s.id,{inputId:'second',parentInputId:'first',text:'two',assistantOrigin,requireReply:true});
+  await tools.get('send_message').execute({text:'first'},{callId:'a'});
+  f.emit(agent,'user/message',agent.inbox.nextStep.shift());
+  stop();
+  assert.equal(agent.inbox.nextStep.shift().source.kind,'xixi-reply-check');
+  await tools.get('no_reply').execute({},{callId:'b'});
+  stop();
+  assert.equal(agent.inbox.nextStep.length,0);
+  f.finish(agent.id);await tick();
+  assert.equal((await f.b.input(s.id,'first')).status,'completed');
+});
+
+test('unresolved owner input fails after bounded correction',async t=>{
+  const f=await fixture(t);
+  const s=await f.b.session({id:'guard',kind:'daily',platformLibraryTools:true,toolScopes:[]});
+  await f.b.deliver(s.id,{inputId:'missing',text:'one',assistantTools:['send_message','no_reply']});
+  const agent=f.agents.get(s.remoteSessionId);
+  for(let i=0;i<3;i++){
+    f.ctx.bail('agent/turn-stopping',{agent,signal:new AbortController().signal});
+    assert.equal(agent.inbox.nextStep.length,i<2?1:0);
+    agent.inbox.nextStep.shift();
+  }
+  f.finish(agent.id);await tick();
+  assert.equal((await f.b.input(s.id,'missing')).status,'failed');
+});
+
+for(const outcome of ['sent','unknown','lost','failed']){
+  test('merged owner inputs and send outcome '+outcome,async t=>{
+    const f=await fixture(t,{callback:async ()=>{
+      if(outcome==='lost')throw Error('lost');
+      return {ok:outcome==='sent',data:{status:outcome}};
+    }});
+    const s=await f.b.session({id:'guard',kind:'daily',platformLibraryTools:true,toolScopes:[]});
+    const agent=f.agents.get(s.remoteSessionId),assistantOrigin={channel:'onebot:test',peer:'owner'};
+    await f.b.deliver(s.id,{inputId:'first',text:'one',assistantTools:['send_message','no_reply'],assistantOrigin});
+    await f.b.steer(s.id,{inputId:'second',parentInputId:'first',text:'two',assistantOrigin,requireReply:true});
+    f.emit(agent,'user/message',agent.inbox.nextStep.shift());
+    const send=f.calls.toolsByAgent.get(agent.id).get('send_message').execute({text:'both'},{callId:'a'});
+    if(outcome==='lost')await assert.rejects(send,/lost/);else await send;
+    f.ctx.bail('agent/turn-stopping',{agent,signal:new AbortController().signal});
+    assert.equal(agent.inbox.nextStep.length,outcome==='failed'?1:0);
+    f.finish(agent.id);await tick();
+    assert.equal((await f.b.input(s.id,'first')).status,outcome==='sent'?'completed':'failed');
+  });
+}

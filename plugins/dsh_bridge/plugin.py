@@ -113,7 +113,7 @@ EMERGENCY_TOOL = "notify_emergency"
 MEDIA_TOOLS = ("send_image", "send_file")
 OUTBOUND_TOOLS = ("send_message", *MEDIA_TOOLS)
 AUTONOMY_TOOLS = ("wakeup_schedule", "wakeup_list", "wakeup_cancel")
-TASK_DAILY_TOOLS = ("send_message", *MEDIA_TOOLS, "ask_think", EMERGENCY_TOOL, *AUTONOMY_TOOLS)
+TASK_DAILY_TOOLS = ("no_reply", "send_message", *MEDIA_TOOLS, "ask_think", EMERGENCY_TOOL, *AUTONOMY_TOOLS)
 TASK_THINK_TOOLS = ("send_message", *MEDIA_TOOLS, "message_daily", "task_create", "task_cancel", "task_list",
                     "session_list", "session_read", *TASK_READ_TOOLS, EMERGENCY_TOOL, *AUTONOMY_TOOLS)
 DREAM_TOOLS = ("dream_read_dialogue", "task_result_read", "task_artifact_read")
@@ -131,6 +131,7 @@ class DshService:
         self.context = context
         self.timeout = timeout
         self.agent_preset = agent_preset
+        self.require_owner_reply = getattr(context, "config", {}).get("requireOwnerReply", False)
         self.poll_interval = 0.2
         self.policy = PromptPolicy(context.data_dir / "prompt-policy.json", self.capabilities)
         self.last_attachment_warning = None
@@ -313,7 +314,7 @@ class DshService:
         if kind == "think":
             tools = TASK_THINK_TOOLS
         elif kind in {"chat", "startup_unread"}:
-            tools = TASK_DAILY_TOOLS
+            tools = TASK_DAILY_TOOLS if owner and self.require_owner_reply else tuple(t for t in TASK_DAILY_TOOLS if t != "no_reply")
         else:
             return []
         autonomy = self._optional_service("autonomy") is not None
@@ -450,12 +451,15 @@ class DshService:
             warning = "第 " + "、".join(missing[:20]) + " 张等共 " + str(len(missing)) + " 张图片未送达。请告知主人，继续处理可读内容。"
             self._warn_attachment(warning)
             presentation += "\n\n" + warning
-        if owner and kind in {"chat", "startup_unread"} and persona and "send_message" not in rendered:
+        assistant_tools = self._assistant_tools(kind, owner)
+        if "no_reply" in assistant_tools:
+            presentation += ("\n\n【系统】主人来信必须用 send_message 或发送图片、文件实际回复，直接输出主人看不到。连续来信可以合并回复。确实无需回复时调用 no_reply 告知 Core。"
+                             "闲聊简短自然，别写成技术报告。严肃话题、深入讨论和汇报可按需展开。")
+        elif owner and kind in {"chat", "startup_unread"} and persona and "send_message" not in rendered:
             presentation += ("\n\n【系统】回复主人须用 send_message，直接输出主人看不到。无需打扰时可静默。"
                              "闲聊简短自然，别写成技术报告。严肃话题、深入讨论和汇报可按需展开。")
         envelope = {"inputId": delivery_id or "input-" + uuid4().hex, "text": raw_text, "presentationText": presentation,
                     "libraryTools": self._library_tools(kind), **({"images": images} if images else {})}
-        assistant_tools = self._assistant_tools(kind, owner)
         if any(row.get("event", {}).get("eventType") == "idle_tick" for row in rows):
             assistant_tools = [t for t in assistant_tools if t not in OUTBOUND_TOOLS]
         if assistant_tools:
@@ -472,6 +476,7 @@ class DshService:
     def _steer(self, session, parent_input, state, rows, context):
         ticket = uuid4().hex
         envelope = self._turn_envelope(state, rows, "chat", "", context, steer_ticket=ticket)
+        envelope["requireReply"] = "no_reply" in envelope.get("assistantTools", ())
         for key in ("assistantTools", "libraryTools"):
             envelope.pop(key, None)
         path = f"/sessions/{session}/steer"
@@ -626,6 +631,10 @@ class DshService:
                   "work": TASK_WORK_TOOLS, "dream": DREAM_TOOLS}.get(kind, ())
         if tool not in scopes:
             raise PlatformError("dsh_tool_invalid", "当前会话不能调用此工具", 403)
+        if tool == "no_reply":
+            if not self.require_owner_reply:
+                raise ValueError("未启用主人来信回复检查")
+            return self.context.services.get("assistant").mark_no_reply(request["sessionId"], request["inputId"])
         if tool == "send_message":
             return self.context.services.get("assistant").send_outbound(
                 request["sessionId"], request["inputId"], request_id, request.get("origin"), args.get("text"), kind=kind)
@@ -706,12 +715,14 @@ class DshService:
 class Plugin:
     @staticmethod
     def validate_config(config):
-        if not isinstance(config, dict) or set(config) - {"mode", "url", "tokenEnv", "timeoutSeconds", "agentPreset"}:
+        if not isinstance(config, dict) or set(config) - {"mode", "url", "tokenEnv", "timeoutSeconds", "agentPreset", "requireOwnerReply"}:
             raise ValueError("DSH 桥配置包含未知字段")
         if config.get("mode", "dsh") not in ("mock", "dsh"):
             raise ValueError("DSH 桥 mode 只支持 dsh 或 mock")
         if config.get("agentPreset", "standard") not in ("standard", "minimal"):
             raise ValueError("DSH 桥 agentPreset 只支持 standard 或 minimal")
+        if not isinstance(config.get("requireOwnerReply", False), bool):
+            raise ValueError("requireOwnerReply 必须是布尔值")
         timeout = config.get("timeoutSeconds", 300)
         if type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("DSH 桥 timeoutSeconds 须为正数")
@@ -745,7 +756,7 @@ class Plugin:
         health = service.startup_health()
         if mode == "dsh" and health.get("connectionMode") != "existing-dsh":
             raise ValueError("指定地址未提供现有 DSH 桥")
-        self._status = {"mode": mode, "agentPreset": service.agent_preset, "dshVersion": health.get("dshVersion"),
+        self._status = {"mode": mode, "requireOwnerReply": service.require_owner_reply, "agentPreset": service.agent_preset, "dshVersion": health.get("dshVersion"),
                         "model": health.get("modelConnection", {}).get("validationModel")}
         if mode == "dsh":
             self._status["url"] = runtime.url

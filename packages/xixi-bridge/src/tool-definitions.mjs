@@ -77,6 +77,10 @@ export const definitions = {
     description: "Ask Core to send one high-priority ntfy alert to the preconfigured owner topic for an urgent issue that needs attention now, such as a confirmed fault when the usual reply channel is unavailable. Use a short factual summary without credentials or private conversation. Do not use it for routine replies or progress. An unknown status may already have been delivered; do not retry.",
     parameters: { text: { type: "string", required: true, description: "Urgent issue and action needed, up to 400 characters" } }
   },
+  no_reply: {
+    description: "仅当最新主人来信确实无需回应时，向 Core 明确标记无需回复。不会发送 QQ 消息，不能代替正常答复。",
+    parameters: {},
+  },
   send_message: {
     description:
       "Send a real message to the owner. Receipt is separate from acceptance.",

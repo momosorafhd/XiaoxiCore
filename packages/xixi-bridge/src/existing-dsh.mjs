@@ -22,7 +22,7 @@ const TASK_READ_TOOLS = ['task_status','task_result_read','task_artifact_read'];
 const PLATFORM_MEDIA_TOOLS = ['send_image','send_file'];
 const PLATFORM_OUTBOUND_TOOLS = new Set(['send_message',...PLATFORM_MEDIA_TOOLS]);
 const PLATFORM_ASSISTANT_TOOLS = {
-  daily:['system_inspect','send_message',...PLATFORM_MEDIA_TOOLS,'ask_think','notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
+  daily:['no_reply','system_inspect','send_message',...PLATFORM_MEDIA_TOOLS,'ask_think','notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
   think:['system_inspect','send_message',...PLATFORM_MEDIA_TOOLS,'message_daily','task_create','task_cancel','task_list','session_list','session_read',...TASK_READ_TOOLS,'notify_emergency',...PLATFORM_AUTONOMY_TOOLS],
   work:[...TASK_READ_TOOLS,'task_artifact_write',...PLATFORM_MEDIA_TOOLS,'notify_emergency'],
   dream:['system_inspect','task_result_read','task_artifact_read','dream_read_dialogue'],
@@ -101,6 +101,19 @@ export class ExistingDshBridge {
         partSha256:Object.fromEntries(Object.entries(rendered).map(([part,text])=>[part,createHash('sha256').update(text).digest('hex')])),
         observedAt:new Date().toISOString(),source:'owned-frozen-session-policy'});
       return rendered;
+    });
+    this.offReplyGuard=ctx.on('agent/turn-stopping',({agent,signal})=>{
+      if(this.closing||signal.aborted)return;
+      const id=this.store.get('remote-map',agent.id);
+      if(!id)return;
+      const inputId=this.store.get('active-input',id);
+      const row=inputId&&this.store.get('input',inputId);
+      if(!row?.replyPending||row.status!=='running'||row.ending||row.sendUncertain)return;
+      // Two corrective steps at most. settle() rejects an unresolved completion.
+      if((row.replyChecks??0)>=2)return;
+      this.store.set('input',inputId,{...row,replyChecks:(row.replyChecks??0)+1});
+      agent.steer(this.createUserMessage({source:{kind:'xixi-reply-check',parentInputId:inputId},
+        content:[{type:'text',text:'【系统】最新主人来信尚未处理。直接输出不会送达，请调用 send_message 实际回复。确实无需回应才调用 no_reply。'}]}));
     });
     this.offEvent=ctx.on('session/event',(session,event)=>this.onEvent(session,event));
     this.offCreated=ctx.on('agent/created',async({agent})=>{const id=this.store.get('remote-map',agent.id);if(id)await this.bindAgent(id,agent);});
@@ -256,7 +269,23 @@ export class ExistingDshBridge {
         if(legacySend)rememberLegacySend(1);
         this.store.set('work-tool',requestId,{sessionId:id,inputId,name,status:'running'});
         const origin=input?.input.assistantOrigin;
-        const result=await this.callback({sessionId:id,sessionKind:c.kind,inputId,tool:name,args,requestId,...(origin?{origin}:{})},exec.signal);
+        let result;
+        try{
+          result=await this.callback({sessionId:id,sessionKind:c.kind,inputId,tool:name,args,requestId,...(origin?{origin}:{})},exec.signal);
+        }catch(error){
+          // A lost callback response can hide a successful QQ delivery.
+          const row=this.store.get('input',inputId);
+          if(isOutbound&&row?.replyPending)this.store.set('input',inputId,{...row,sendUncertain:true});
+          throw error;
+        }
+        if(isOutbound||name==='no_reply'){
+          const row=this.store.get('input',inputId);
+          const state=result?.data?.status??result?.state;
+          if(row?.replyPending&&result?.ok===true&&state===(isOutbound?'sent':'no_reply'))
+            this.store.set('input',inputId,{...row,replyPending:false});
+          else if(row?.replyPending&&isOutbound&&['unknown','sending'].includes(state))
+            this.store.set('input',inputId,{...row,sendUncertain:true});
+        }
         if(legacySend){
           const status=result?.state??result?.data?.state??result?.data?.status??result?.state??result?.status;
           if(result?.ok===false&&!['unknown','sending'].includes(status))rememberLegacySend(-1);
@@ -302,7 +331,7 @@ export class ExistingDshBridge {
       const content=[start,runSections,runFragments,presentation(input)].filter(Boolean).join('\n\n');
       // Keep the digest for duplicate admission without retaining another copy of image bytes.
       const {images,...metadata}=input;
-      this.store.set('input',input.inputId,{sessionId:id,inputId:input.inputId,input:metadata,inputHash:hash(input),submissionStarted:false,status:'preparing',cursor:agent.session.seq,output:''});
+      this.store.set('input',input.inputId,{sessionId:id,inputId:input.inputId,input:metadata,replyPending:input.assistantTools?.includes('no_reply')??false,inputHash:hash(input),submissionStarted:false,status:'preparing',cursor:agent.session.seq,output:''});
       this.store.set('active-input',id,input.inputId);
       let submitting=false;
       try{
@@ -368,7 +397,10 @@ export class ExistingDshBridge {
           record?.status==='running'&&!record.ending&&agent?.status==='running';
       };
       if(!active())return {status:'deferred'};
-      const origin=this.store.get('input',parentInputId).input.assistantOrigin;
+      // A background turn cannot acquire owner tools halfway through.
+      const parent=this.store.get('input',parentInputId).input;
+      if(input.requireReply&&!parent.assistantTools?.includes('no_reply'))return {status:'deferred'};
+      const origin=parent.assistantOrigin;
       if(!origin||origin.channel!==assistantOrigin?.channel||origin.peer!==assistantOrigin?.peer)
         throw Error('STEERING_ORIGIN_MISMATCH');
       const {blocks,attachmentWarning}=await this.inputBlocks(presentation(input),images);
@@ -402,6 +434,10 @@ export class ExistingDshBridge {
     const inputId=this.store.get('active-input',id),r=inputId&&this.store.get('input',inputId);
     if(!r||TERMINAL.has(r.status))return;
     if(event.type==='user/message'&&event.data?.source?.rpcId===inputId)this.store.set('input',inputId,{...r,status:'running'});
+    // Invalidate the previous decision only when the model consumes fresh owner input.
+    if(event.type==='user/message'&&event.data?.source?.kind==='xixi-owner-steer'&&
+       event.data.source.parentInputId===inputId&&r.input.assistantTools?.includes('no_reply'))
+      this.store.set('input',inputId,{...r,replyPending:true,replyChecks:0});
     if(event.type==='assistant/message')this.store.set('input',inputId,{...r,output:textOf(event)});
     if(event.type==='turn/end'){
       this.store.set('input',inputId,{...r,ending:true});
@@ -421,6 +457,8 @@ export class ExistingDshBridge {
   }
   async settle(id,inputId,reason){
     const r=this.store.get('input',inputId);if(!r||TERMINAL.has(r.status))return r;
+    if(reason.kind==='completed'&&r.replyPending)
+      reason={kind:'failed',error:'Owner input missing confirmed delivery or no_reply'};
     const sent=r.legacySends>0;
     const result={...r,status:reason.kind==='completed'?'completed':reason.kind==='aborted'?'stopped':'failed',text:sent?'':r.output??'',usage:await this.usage(id),nativeCompaction:!!this.store.get('native-compaction',id),...(reason.kind==='completed'?{}:{error:JSON.stringify(reason)})};
     if(reason.kind==='completed'){const c=this.store.get('session',id),a=this.ctx.agents.get(c.remoteId);this.store.set('host','online-verification',{onlineVerified:true,verifiedAt:new Date().toISOString(),provider:a?.model.current()?.provider,model:a?.model.current()?.model,method:'completed-existing-dsh-turn'});}
@@ -648,6 +686,7 @@ export class ExistingDshBridge {
       const inputId=this.store.get('active-input',id),r=inputId&&this.store.get('input',inputId);
       if(r&&!TERMINAL.has(r.status))await this.reconcile(id,inputId).catch(()=>{});
     }
+    this.offReplyGuard?.();
     this.offEvent?.();
     for(const h of this.handles.values())for(const dispose of [...h.platformDisposers,...h.disposers])dispose();
     this.handles.clear();this.store.close();await this.lease.release();

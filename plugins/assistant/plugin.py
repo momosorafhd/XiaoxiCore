@@ -1153,6 +1153,14 @@ class Plugin:
         with self._condition:
             self._store.update(last_attachment_warning={"message": warning[:500], "at": time.time()})
 
+    def mark_no_reply(self, session, turn):
+        with self._condition:
+            self.active_origin("daily", session, turn)
+            if self._delivery[3].get("source", "owner") != "owner":
+                raise ValueError("仅主人来信可以标记无需回复")
+            self._store.update(last_no_reply_turn=turn)
+            return {"status": "no_reply"}
+
     def send_outbound(self, session, turn, request, origin, text, *, kind="daily"):
         if not isinstance(text, str) or not text.strip() or len(text) > 1000000 or not isinstance(origin, dict):
             raise ValueError("发送需要有效正文和本轮来源")
@@ -1299,6 +1307,7 @@ class Plugin:
         uncertain = []
         status = "failed"
         cancel = self._daily_cancel
+        turn = None
         reply_order = orders[-1]
         origin = (messages[-1]["channel"], messages[-1]["peer"])
 
@@ -1392,7 +1401,8 @@ class Plugin:
             references = {} if status == "queued" else self._archive(orders, messages)
             with self._condition:
                 self._store.update(last_delivery={"state": problems[-1]["status"] if problems else
-                    "sent" if sent else "silent" if status == "completed" else status,
+                    "sent" if sent else "no_reply" if status == "completed" and
+                    self._store.get("last_no_reply_turn") == turn else "silent" if status == "completed" else status,
                     "confirmed": len(sent), "at": time.time()})
                 self._store.finish_batch(orders, status, reply, references, executed=executed, reply_at=reply_time,
                                          recovery_orders=recovery_orders, synced=synced, reply_order=reply_order,

@@ -63,6 +63,10 @@
   try{await api('/api/platform/modules/'+encodeURIComponent(id)+'/'+action,'POST');notify({start:'模块已启用。',stop:'模块已停用。',reload:'插件代码与已保存配置已重新载入。'}[action]);}
   catch(error){notify(error.message,true);}finally{busy.delete(id);await refresh();}
  }
+ const replyLabel=document.createElement('label'),replyCheck=document.createElement('input');
+ replyCheck.type='checkbox';
+ replyLabel.append(replyCheck,' 主人来信必须回复或明确标记无需回复');
+ $('json-settings').before(replyLabel);
  async function openConfig(item){
   try{
    const result=await api('/api/platform/config/'+encodeURIComponent(item.id));
@@ -70,7 +74,10 @@
    const bridge=$('bridge-settings');
    bridge.hidden=bridge.disabled=item.id!=='message_bridge';
    $('json-settings').hidden=!bridge.hidden;
+   replyLabel.hidden=item.id!=='dsh_bridge';
+   replyCheck.checked=result.config.requireOwnerReply===true;
    if(bridge.hidden){
+    if(item.id==='dsh_bridge')delete result.config.requireOwnerReply;
     $('config-value').value=JSON.stringify(result.config,null,2);
    }else{
     bridgeConfig=result.config;
@@ -100,6 +107,7 @@
     config=JSON.parse($('config-value').value);
     if(!config||typeof config!=='object'||Array.isArray(config))throw new Error('配置必须是 JSON 对象。');
    }
+   if(configId==='dsh_bridge')config.requireOwnerReply=replyCheck.checked;
    await api('/api/platform/config/'+encodeURIComponent(configId),'PUT',{config});
    configNotice('配置已保存。重新载入后生效，启用状态未改变。');await refresh();
   }

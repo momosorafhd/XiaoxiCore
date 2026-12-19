@@ -857,6 +857,19 @@ class AssistantAcceptance(unittest.TestCase):
         self.assertEqual(self.status()["startup_unread"]["state"], "empty")
         self.assertFalse(self.status()["startup_unread_retry_available"])
 
+    def test_explicit_no_reply_is_visible_without_qq_send(self):
+        self.start_receiving()
+        def decide(session, messages, **kwargs):
+            service = self.app.services.get("assistant")
+            result = service.mark_no_reply(session, kwargs["context"]["_deliveryId"])
+            self.assertEqual(result["status"], "no_reply")
+            return ""
+        self.dsh.execute = decide
+        self.receive(message("ack"))
+        self.idle()
+        self.assertEqual(self.messages.sent, [])
+        self.assertEqual(self.status()["last_delivery"]["state"], "no_reply")
+
     def test_plain_daily_output_is_silent(self):
         self.start_receiving()
         self.dsh.execute = lambda *a, **kw: "ordinary final text"
